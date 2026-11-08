@@ -383,8 +383,11 @@ clears it) and the text itself; all stored in `ToolState`.
 **Right dock**:
 
 - `LayersPanel` — rebuilt from scratch (debounced 120 ms) whenever `layers_changed` fires;
-  list rows are reversed relative to `doc.layers`. Editing a row (checkbox, rename) calls
-  `doc.set_layer_props`.
+  list rows are reversed relative to `doc.layers`. Rows are drawn by `LayerDelegate`
+  (eye icon · thumbnail · name; hidden layers are dimmed). Clicks on the eye are caught by
+  an event filter on the list's viewport (so they toggle visibility without selecting the
+  row); double-click on the name renames. Both go through `doc.set_layer_props`, so they're
+  undoable.
 - History — a stock `QUndoView` attached to the undo group (no custom code).
 - `AnalysisPanel` — histogram + stats, recomputed (debounced 300 ms) only while visible;
   big images are downscaled to ~1 MP first so it stays fast.
