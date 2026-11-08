@@ -32,6 +32,22 @@ def _image_filter() -> str:
     return " ".join(f"*.{e}" for e in exts)
 
 
+def process_memory_mb() -> float | None:
+    """Resident memory (RSS) of this process in MB, or None if it can't be measured."""
+    try:
+        with open("/proc/self/status") as f:  # Linux
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    try:  # other platforms, if psutil happens to be installed
+        import psutil
+        return psutil.Process().memory_info().rss / (1024 * 1024)
+    except Exception:
+        return None
+
+
 def release_memory():
     """Collect leftover Python cycles and ask glibc to return freed heap pages to the OS."""
     gc.collect()
@@ -316,6 +332,21 @@ class MainWindow(QMainWindow):
             w.setMinimumWidth(90)
             sb.addPermanentWidget(w)
         self.tools.tool_changed.connect(lambda t: sb.showMessage(f"Tool: {TOOLS[t][0]}", 2000))
+
+        # Memory readout (resident memory of this process), refreshed every second.
+        if process_memory_mb() is not None:
+            self.mem_label = QLabel()
+            self.mem_label.setMinimumWidth(100)
+            self.mem_label.setToolTip("Memory used by Magical Pillow (resident set size), updated every second")
+            sb.addPermanentWidget(self.mem_label)
+            self._mem_timer = QTimer(self, interval=1000, timeout=self._update_memory_label)
+            self._mem_timer.start()
+            self._update_memory_label()
+
+    def _update_memory_label(self):
+        mb = process_memory_mb()
+        if mb is not None:
+            self.mem_label.setText(f"Mem: {mb:,.0f} MB")
 
     # ================================================================== panels
     PANEL_FACTORIES = {
