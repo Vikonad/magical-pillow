@@ -1,0 +1,657 @@
+"""The main editor window."""
+from __future__ import annotations
+
+import ctypes
+import gc
+import sys
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QPainter, QTransform, QUndoGroup
+from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QGridLayout, QLabel, QMainWindow,
+                               QMessageBox, QPushButton, QStackedWidget, QTabWidget, QUndoView,
+                               QVBoxLayout, QWidget)
+
+from . import imageops
+from .canvas import CanvasView
+from .dialogs import NewProjectDialog, ResizeDialog
+from .document import PROJECT_EXT, Document, Layer, new_image
+from .panels.info_panels import AnalysisPanel, UtilityTab
+from .panels.layers_panel import LayersPanel
+from .panels.text_panel import TextPanel
+from .panels.tool_panels import (ColorsPanel, CursorInfoPanel, DrawingPanel, EffectsPanel, FiltersPanel,
+                                 PlaceholderPanel, TransformPanel, UtilityPanel)
+from .tools import TOOLS, ToolState
+
+APP_TITLE = "Magical Pillow"
+
+
+def _image_filter() -> str:
+    exts = sorted({bytes(f).decode() for f in QImageReader.supportedImageFormats()})
+    return " ".join(f"*.{e}" for e in exts)
+
+
+def release_memory():
+    """Collect leftover Python cycles and ask glibc to return freed heap pages to the OS."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+
+def flip(img, horizontal: bool):
+    orient = Qt.Orientation.Horizontal if horizontal else Qt.Orientation.Vertical
+    if hasattr(img, "flipped"):
+        return img.flipped(orient)
+    return img.mirrored(horizontal, not horizontal)
+
+
+class MainWindow(QMainWindow):
+    document_changed = Signal(object)        # Document | None
+    cursor_info = Signal(object, object)     # QPoint | None, QColor | None
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1500, 900)
+        self.tools = ToolState()
+        self.undo_group = QUndoGroup(self)
+        self.doc: Document | None = None
+        self.canvas: CanvasView | None = None
+        self.show_pixel_grid = True
+        self.actions_by_name: dict[str, QAction] = {}
+        self._doc_actions: list[QAction] = []
+
+        self._build_actions()
+        self._build_central()
+        self._build_docks()
+        self._build_menus()
+        self._build_statusbar()
+        self._on_tab_changed(-1)
+
+    # ================================================================== construction
+    def _act(self, name, text, slot, shortcut=None, needs_doc=True, tip=None):
+        a = QAction(text, self)
+        if shortcut:
+            if isinstance(shortcut, (list, tuple)):
+                a.setShortcuts([QKeySequence(s) for s in shortcut])
+            else:
+                a.setShortcut(QKeySequence(shortcut))
+        if tip:
+            a.setStatusTip(tip)
+        a.triggered.connect(lambda _=False: self._safe(slot))
+        self.addAction(a)
+        self.actions_by_name[name] = a
+        if needs_doc:
+            self._doc_actions.append(a)
+        return a
+
+    def _safe(self, fn):
+        try:
+            fn()
+        except Exception as exc:  # keep the app alive and tell the user
+            traceback.print_exc()
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, APP_TITLE, f"Something went wrong:\n\n{exc}")
+
+    def _build_actions(self):
+        A = self._act
+        SK = QKeySequence.StandardKey
+        # File
+        A("new_project", "&New Project…", self.new_project, SK.New, needs_doc=False)
+        A("open", "&Open…", self.open_dialog, SK.Open, needs_doc=False)
+        A("import_layer", "&Import Image as Layer…", self.import_layer, "Ctrl+Shift+I")
+        A("save", "&Save", self.save, SK.Save)
+        A("save_as", "Save &As…", self.save_as, "Ctrl+Shift+S")
+        A("export", "&Export Image…", self.export, "Ctrl+E")
+        A("close_tab", "&Close Project", lambda: self.close_tab(self.tabs.currentIndex()), SK.Close)
+        A("quit", "&Quit", self.close, SK.Quit, needs_doc=False)
+        # Edit
+        undo = self.undo_group.createUndoAction(self, "&Undo")
+        undo.setShortcut(SK.Undo)
+        redo = self.undo_group.createRedoAction(self, "&Redo")
+        redo.setShortcuts([QKeySequence(SK.Redo), QKeySequence("Ctrl+Y")])
+        self.actions_by_name["undo"], self.actions_by_name["redo"] = undo, redo
+        A("cut", "Cu&t", self.cut, SK.Cut)
+        A("copy", "&Copy", self.copy, SK.Copy)
+        A("copy_merged", "Copy &Merged", lambda: self.copy(merged=True), "Ctrl+Shift+C")
+        A("paste", "&Paste as New Layer", self.paste, SK.Paste, needs_doc=False)
+        A("clear", "C&lear", self.clear, SK.Delete)
+        A("fill_selection", "&Fill with Pen Color", self.fill_selection, "Alt+Backspace")
+        # Select
+        A("select_all", "Select &All", lambda: self.doc.set_selection(self.doc.rect), SK.SelectAll)
+        A("deselect", "&Deselect", lambda: self.doc.set_selection(None), "Ctrl+Shift+A")
+        # View
+        A("zoom_in", "Zoom &In", lambda: self.canvas.zoom_in(), [SK.ZoomIn, "Ctrl+="])
+        A("zoom_out", "Zoom &Out", lambda: self.canvas.zoom_out(), SK.ZoomOut)
+        A("zoom_fit", "&Fit to Window", lambda: self.canvas.fit(), "Ctrl+0")
+        A("zoom_100", "&Actual Size (100%)", lambda: self.canvas.actual_size(), "Ctrl+1")
+        # Image
+        A("resize_image", "&Resize Image…", self.resize_image)
+        A("canvas_size", "&Canvas Size…", self.canvas_size)
+        A("crop", "Crop to &Selection", self.crop, "Ctrl+Shift+X")
+        A("rotate_cw", "Rotate 90° &Clockwise", lambda: self._rotate(90))
+        A("rotate_ccw", "Rotate 90° Counter-clock&wise", lambda: self._rotate(-90))
+        A("rotate_180", "Rotate &180°", lambda: self._rotate(180))
+        A("flip_image_h", "Flip &Horizontally", lambda: self.doc.transform_all(lambda i: flip(i, True), "Flip horizontally"))
+        A("flip_image_v", "Flip &Vertically", lambda: self.doc.transform_all(lambda i: flip(i, False), "Flip vertically"))
+        A("flatten", "F&latten Image", lambda: self.doc.flatten())
+        # Layer
+        A("new_layer", "&New Layer", lambda: self.doc.add_layer(), "Ctrl+Shift+N")
+        A("duplicate_layer", "&Duplicate Layer", lambda: self.doc.duplicate_layer(), "Ctrl+J")
+        A("delete_layer", "De&lete Layer", lambda: self.doc.delete_layer())
+        A("layer_up", "Move Layer &Up", lambda: self.doc.move_layer(1), "Ctrl+]")
+        A("layer_down", "Move Layer Do&wn", lambda: self.doc.move_layer(-1), "Ctrl+[")
+        A("merge_down", "&Merge Down", lambda: self.doc.merge_down(), "Ctrl+Shift+M")
+        A("flip_layer_h", "Flip Layer Horizontally", lambda: self.doc.apply_to_layer(lambda r: flip(r, True), "Flip layer"))
+        A("flip_layer_v", "Flip Layer Vertically", lambda: self.doc.apply_to_layer(lambda r: flip(r, False), "Flip layer"))
+        A("rotate_layer_180", "Rotate Layer 180°",
+          lambda: self.doc.apply_to_layer(lambda r: r.transformed(QTransform().rotate(180)), "Rotate layer"))
+        # Tools (single-key shortcuts)
+        for tid, (label, key) in TOOLS.items():
+            A(f"tool_{tid}", label, lambda t=tid: self.tools.set_tool(t), key, needs_doc=False)
+        A("swap_colors", "Swap Pen/Fill Colors", lambda: self.tools.set(
+            color=QColor(self.tools.fill_color), fill_color=QColor(self.tools.color)), "X", needs_doc=False)
+        A("brush_smaller", "Smaller Brush", lambda: self.tools.set(width=max(1, round(self.tools.width / 1.2))), "[",
+          needs_doc=False)
+        A("brush_bigger", "Bigger Brush", lambda: self.tools.set(width=min(500, round(self.tools.width * 1.2) + 1)), "]",
+          needs_doc=False)
+        # Help
+        A("about", "&About Magical Pillow", self.about, needs_doc=False)
+        A("shortcuts", "&Keyboard Shortcuts", self.show_shortcuts, "F1", needs_doc=False)
+
+    def _build_central(self):
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        empty = QWidget()
+        lay = QVBoxLayout(empty)
+        lay.addStretch(1)
+        msg = QLabel("No project is open")
+        f = msg.font()
+        f.setPointSizeF(f.pointSizeF() * 1.6)
+        f.setBold(True)
+        msg.setFont(f)
+        msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(msg)
+        for key in ("new_project", "open"):
+            b = QPushButton(self.actions_by_name[key].text().replace("&", ""))
+            b.setMaximumWidth(260)
+            b.clicked.connect(self.actions_by_name[key].trigger)
+            lay.addWidget(b, 0, Qt.AlignmentFlag.AlignHCenter)
+        lay.addStretch(2)
+
+        self.central = QStackedWidget()
+        self.central.addWidget(empty)
+        self.central.addWidget(self.tabs)
+        self.setCentralWidget(self.central)
+
+    def _dock(self, name, widget, area):
+        d = QDockWidget(name, self)
+        d.setObjectName(name)
+        d.setWidget(widget)
+        d.setTitleBarWidget(QWidget())  # tabs act as the title, like the reference UI
+        d.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.addDockWidget(area, d)
+        return d
+
+    def _build_docks(self):
+        self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
+
+        # ---- left: Tools / AI
+        tools_page = QWidget()
+        tl = QVBoxLayout(tools_page)
+        tl.setContentsMargins(4, 4, 4, 4)
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        layout = [("Drawing", 0, 0, 1), ("Text", 0, 1, 1), ("Filters", 1, 0, 1), ("Effects", 1, 1, 1),
+                  ("Analysis", 2, 0, 1), ("Utility", 2, 1, 1), ("Animations", 3, 0, 2),
+                  ("Colors Manipulation", 4, 0, 2), ("Transformations", 5, 0, 2)]
+        for name, r, c, span in layout:
+            b = QPushButton(name)
+            b.clicked.connect(lambda _=False, n=name: self.open_panel(n))
+            grid.addWidget(b, r, c, 1, span)
+        tl.addLayout(grid)
+        tl.addSpacing(6)
+        self.panel_tabs = QTabWidget()
+        self.panel_tabs.setDocumentMode(True)
+        self.panel_tabs.setTabsClosable(True)
+        self.panel_tabs.tabCloseRequested.connect(self._close_panel)
+        tl.addWidget(self.panel_tabs, 1)
+        self.panels: dict[str, QWidget] = {}
+
+        left_tabs = QTabWidget()
+        left_tabs.addTab(tools_page, "Tools")
+        left_tabs.addTab(PlaceholderPanel(
+            "AI", "AI-assisted tools (background removal, upscaling, generative fill…) "
+                  "are not implemented yet.", self), "AI")
+        left_tabs.setMinimumWidth(250)
+        self.left_dock = self._dock("Tools", left_tabs, Qt.DockWidgetArea.LeftDockWidgetArea)
+
+        # ---- bottom: Text
+        self.text_panel = TextPanel(self)
+        bottom_tabs = QTabWidget()
+        bottom_tabs.addTab(self.text_panel, "Text")
+        self.text_dock = self._dock("Text", bottom_tabs, Qt.DockWidgetArea.BottomDockWidgetArea)
+
+        # ---- right: Layers / History / Analysis / Utility
+        right_tabs = QTabWidget()
+        self.layers_panel = LayersPanel(self)
+        right_tabs.addTab(self.layers_panel, "Layers")
+        history = QUndoView(self.undo_group)
+        history.setEmptyLabel("<original>")
+        right_tabs.addTab(history, "History")
+        self.analysis_panel = AnalysisPanel(self)
+        right_tabs.addTab(self.analysis_panel, "Analysis")
+        right_tabs.addTab(UtilityTab(self), "Utility")
+        right_tabs.setMinimumWidth(280)
+        self.right_tabs = right_tabs
+        self.right_dock = self._dock("Panels", right_tabs, Qt.DockWidgetArea.RightDockWidgetArea)
+
+        self.resizeDocks([self.left_dock, self.right_dock], [260, 300], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.text_dock], [130], Qt.Orientation.Vertical)
+        self.open_panel("Filters", focus=False)
+        self.open_panel("Drawing")
+
+    def _build_menus(self):
+        mb = self.menuBar()
+        a = self.actions_by_name
+
+        def menu(title, keys):
+            m = mb.addMenu(title)
+            for k in keys:
+                if k is None:
+                    m.addSeparator()
+                elif isinstance(k, tuple):
+                    sub = m.addMenu(k[0])
+                    for kk in k[1]:
+                        sub.addAction(a[kk])
+                else:
+                    m.addAction(a[k])
+            return m
+
+        menu("&File", ["new_project", "open", None, "save", "save_as", "export", None, "import_layer", None,
+                       "close_tab", "quit"])
+        menu("&Edit", ["undo", "redo", None, "cut", "copy", "copy_merged", "paste", "clear", "fill_selection"])
+        menu("&Select", ["select_all", "deselect"])
+        view = menu("&View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_100", None])
+        for d, label in ((self.left_dock, "Tools Panel"), (self.right_dock, "Layers Panel"), (self.text_dock, "Text Panel")):
+            t = d.toggleViewAction()
+            t.setText(label)
+            view.addAction(t)
+        menu("&Image", ["resize_image", "canvas_size", "crop", None, "rotate_cw", "rotate_ccw", "rotate_180",
+                        "flip_image_h", "flip_image_v", None, "flatten"])
+        menu("&Layer", ["new_layer", "duplicate_layer", "delete_layer", None, "layer_up", "layer_down",
+                        "merge_down", None, "flip_layer_h", "flip_layer_v", "rotate_layer_180"])
+        fm = mb.addMenu("Filte&rs")
+        for name, (fn, specs) in imageops.FILTERS.items():
+            act = fm.addAction(name + ("…" if specs else ""))
+            act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
+            self._doc_actions.append(act)
+        em = fm.addMenu("&Effects")
+        for name, (fn, specs) in imageops.EFFECTS.items():
+            act = em.addAction(name + ("…" if specs else ""))
+            act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
+            self._doc_actions.append(act)
+        fm.addSeparator()
+        adj = fm.addAction("Adjust &Colors…")
+        adj.triggered.connect(lambda: self.open_panel("Colors Manipulation"))
+        menu("&Tools", [f"tool_{t}" for t in TOOLS] + [None, "swap_colors", "brush_smaller", "brush_bigger"])
+        menu("&Help", ["shortcuts", None, "about"])
+
+    def _build_statusbar(self):
+        sb = self.statusBar()
+        self.pos_label = QLabel()
+        self.size_label = QLabel()
+        self.zoom_label = QLabel()
+        for w in (self.pos_label, self.size_label, self.zoom_label):
+            w.setMinimumWidth(90)
+            sb.addPermanentWidget(w)
+        self.tools.tool_changed.connect(lambda t: sb.showMessage(f"Tool: {TOOLS[t][0]}", 2000))
+
+    # ================================================================== panels
+    PANEL_FACTORIES = {
+        "Drawing": DrawingPanel,
+        "Filters": FiltersPanel,
+        "Effects": EffectsPanel,
+        "Analysis": CursorInfoPanel,
+        "Utility": UtilityPanel,
+        "Colors Manipulation": ColorsPanel,
+        "Transformations": TransformPanel,
+    }
+
+    def open_panel(self, name: str, focus: bool = True):
+        if name == "Text":
+            self.text_dock.show()
+            self.tools.set_tool("text")
+            self.text_panel.edit.setFocus()
+            return
+        if name not in self.panels:
+            if name == "Animations":
+                panel = PlaceholderPanel("Animations", "Frame-based animation is not implemented yet.", self)
+            else:
+                panel = self.PANEL_FACTORIES[name](self)
+            self.panels[name] = panel
+            self.panel_tabs.addTab(panel, "Colors" if name == "Colors Manipulation" else name)
+        self.left_dock.show()
+        if focus:
+            self.panel_tabs.setCurrentWidget(self.panels[name])
+
+    def _close_panel(self, index: int):
+        w = self.panel_tabs.widget(index)
+        name = next(k for k, v in self.panels.items() if v is w)
+        del self.panels[name]
+        self.panel_tabs.removeTab(index)
+        w.deleteLater()
+
+    def set_pixel_grid(self, on: bool):
+        self.show_pixel_grid = on
+        for i in range(self.tabs.count()):
+            c = self.tabs.widget(i)
+            c.show_pixel_grid = on
+            c.update()
+
+    # ================================================================== documents
+    def add_document(self, doc: Document):
+        canvas = CanvasView(doc, self.tools)
+        canvas.show_pixel_grid = self.show_pixel_grid
+        # Bound methods (not lambdas capturing the canvas), so closing a tab frees everything.
+        canvas.zoom_changed.connect(self._on_canvas_zoom)
+        canvas.cursor_info.connect(self._on_cursor)
+        canvas.message.connect(self._on_canvas_message)
+        canvas.doc_meta_changed.connect(self._on_canvas_meta)
+        self.undo_group.addStack(doc.undo_stack)
+        idx = self.tabs.addTab(canvas, doc.display_name())
+        self.tabs.setTabToolTip(idx, str(doc.path) if doc.path else doc.name)
+        self.tabs.setCurrentIndex(idx)
+        canvas.setFocus()
+
+    def _on_canvas_zoom(self, _zoom: float):
+        self._update_status(self.sender())
+
+    def _on_canvas_message(self, msg: str):
+        self.statusBar().showMessage(msg, 4000)
+
+    def _on_canvas_meta(self):
+        self._update_tab_title(self.sender())
+
+    def _update_tab_title(self, canvas: CanvasView):
+        i = self.tabs.indexOf(canvas)
+        if i >= 0:
+            self.tabs.setTabText(i, canvas.doc.display_name())
+            self.tabs.setTabToolTip(i, str(canvas.doc.path) if canvas.doc.path else canvas.doc.name)
+        if canvas is self.canvas:
+            self._update_title()
+
+    def _update_title(self):
+        self.setWindowTitle(f"{self.doc.display_name()} — {APP_TITLE}" if self.doc else APP_TITLE)
+
+    def _on_tab_changed(self, index: int):
+        canvas = self.tabs.widget(index) if index >= 0 else None
+        self.canvas = canvas
+        self.doc = canvas.doc if canvas else None
+        self.central.setCurrentIndex(1 if canvas else 0)
+        self.undo_group.setActiveStack(self.doc.undo_stack if self.doc else None)
+        for a in self._doc_actions:
+            a.setEnabled(self.doc is not None)
+        self._update_title()
+        self._update_status(canvas)
+        self.document_changed.emit(self.doc)
+
+    def _update_status(self, canvas):
+        if canvas is None:
+            self.zoom_label.setText("")
+            self.size_label.setText("")
+            self.pos_label.setText("")
+            return
+        if canvas is self.canvas:
+            self.zoom_label.setText(f"{canvas.zoom * 100:.0f}%")
+            self.size_label.setText(f"{canvas.doc.width} × {canvas.doc.height}")
+
+    def _on_cursor(self, pt, color):
+        self.pos_label.setText(f"{pt.x()}, {pt.y()}" if pt is not None else "")
+        self.cursor_info.emit(pt, color)
+
+    def close_tab(self, index: int) -> bool:
+        if index < 0:
+            return True
+        canvas = self.tabs.widget(index)
+        doc = canvas.doc
+        if doc.is_dirty:
+            self.tabs.setCurrentIndex(index)
+            r = QMessageBox.question(
+                self, APP_TITLE, f"“{doc.name}” has unsaved changes. Save before closing?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
+            if r == QMessageBox.StandardButton.Cancel:
+                return False
+            if r == QMessageBox.StandardButton.Save and not self.save():
+                return False
+        self.undo_group.removeStack(doc.undo_stack)
+        self.tabs.removeTab(index)
+        canvas.dispose()
+        doc.dispose()
+        canvas.deleteLater()
+        doc.deleteLater()
+        # Run after Qt has processed the deferred deletions above.
+        QTimer.singleShot(250, release_memory)
+        return True
+
+    def closeEvent(self, e):
+        while self.tabs.count():
+            if not self.close_tab(self.tabs.count() - 1):
+                e.ignore()
+                return
+        e.accept()
+
+    # ================================================================== file operations
+    def new_project(self):
+        dlg = NewProjectDialog(self)
+        if dlg.exec():
+            self.create_project(dlg.project_name(), *dlg.project_size(), dlg.background())
+
+    def create_project(self, name, w, h, background):
+        doc = Document(name, w, h, background)
+        doc.layers.append(Layer("layer 1", new_image(w, h)))
+        doc.active = 1
+        self.add_document(doc)
+
+    def open_dialog(self):
+        flt = f"Projects and images (*{PROJECT_EXT} {_image_filter()});;Magical Pillow Project (*{PROJECT_EXT});;" \
+              f"Images ({_image_filter()});;All files (*)"
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open", "", flt)
+        for p in paths:
+            self.open_path(p)
+
+    def open_path(self, path) -> bool:
+        path = Path(path)
+        for i in range(self.tabs.count()):
+            if self.tabs.widget(i).doc.path == path:
+                self.tabs.setCurrentIndex(i)
+                return True
+        try:
+            doc = Document.load(path) if path.suffix.lower() == PROJECT_EXT else Document.from_image(path)
+        except Exception as exc:
+            QMessageBox.critical(self, APP_TITLE, f"Could not open {path.name}:\n\n{exc}")
+            return False
+        self.add_document(doc)
+        return True
+
+    def save(self) -> bool:
+        if self.doc is None:
+            return False
+        if self.doc.path is None or self.doc.path.suffix.lower() != PROJECT_EXT:
+            return self.save_as()
+        return self._save_to(self.doc.path)
+
+    def save_as(self) -> bool:
+        if self.doc is None:
+            return False
+        start = str(self.doc.path.with_suffix(PROJECT_EXT)) if self.doc.path else f"{self.doc.name}{PROJECT_EXT}"
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project", start, f"Magical Pillow Project (*{PROJECT_EXT})")
+        if not path:
+            return False
+        path = Path(path)
+        if path.suffix.lower() != PROJECT_EXT:
+            path = path.with_suffix(PROJECT_EXT)
+        return self._save_to(path)
+
+    def _save_to(self, path: Path) -> bool:
+        try:
+            self.doc.save(path)
+        except Exception as exc:
+            QMessageBox.critical(self, APP_TITLE, f"Could not save:\n\n{exc}")
+            return False
+        self.statusBar().showMessage(f"Saved {path}", 4000)
+        return True
+
+    def export(self):
+        filters = {"PNG (*.png)": ".png", "JPEG (*.jpg *.jpeg)": ".jpg", "WebP (*.webp)": ".webp",
+                   "BMP (*.bmp)": ".bmp", "TIFF (*.tif *.tiff)": ".tif"}
+        start = str((self.doc.path.parent if self.doc.path else Path.cwd()) / f"{self.doc.name}.png")
+        path, chosen = QFileDialog.getSaveFileName(self, "Export Image", start, ";;".join(filters))
+        if not path:
+            return
+        path = Path(path)
+        if not path.suffix:
+            path = path.with_suffix(filters.get(chosen, ".png"))
+        opaque = path.suffix.lower() in (".jpg", ".jpeg", ".bmp")
+        img = self.doc.composite(QColor("white") if opaque else None)
+        if not img.save(str(path), quality=92):
+            QMessageBox.critical(self, APP_TITLE, f"Could not export to {path}")
+            return
+        self.statusBar().showMessage(f"Exported {path}", 4000)
+
+    def import_layer(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import Image as Layer", "", f"Images ({_image_filter()})")
+        if not path:
+            return
+        img = QImage(path)
+        if img.isNull():
+            QMessageBox.critical(self, APP_TITLE, f"Could not read {path}")
+            return
+        self._add_image_layer(img, Path(path).stem)
+
+    def _add_image_layer(self, img, name):
+        doc = self.doc
+        layer_img = new_image(doc.width, doc.height)
+        if doc.selection is not None:
+            pos = doc.selection.topLeft()
+        else:
+            pos = QRect(0, 0, img.width(), img.height()).translated(
+                (doc.width - img.width()) // 2, (doc.height - img.height()) // 2).topLeft()
+        p = QPainter(layer_img)
+        p.drawImage(pos, img)
+        p.end()
+        doc.add_layer(name, layer_img)
+        doc.set_selection(QRect(pos, img.size()))
+
+    # ================================================================== edit
+    def copy(self, merged: bool = False):
+        rect = self.doc.work_rect()
+        img = self.doc.composite(rect=rect) if merged else self.doc.active_layer.image.copy(rect)
+        QGuiApplication.clipboard().setImage(img)
+        self.statusBar().showMessage(f"Copied {rect.width()} × {rect.height()}", 2500)
+
+    def cut(self):
+        self.copy()
+        self.clear("Cut")
+
+    def clear(self, text="Clear"):
+        self.doc.apply_to_layer(lambda r: new_image(r.width(), r.height()), text)
+
+    def fill_selection(self):
+        c = self.tools.paint_color()
+        self.doc.apply_to_layer(lambda r: _filled(r, c), "Fill selection")
+
+    def paste(self):
+        img = QGuiApplication.clipboard().image()
+        if img.isNull():
+            self.statusBar().showMessage("The clipboard does not contain an image.", 3000)
+            return
+        if self.doc is None:
+            doc = Document("Pasted image", img.width(), img.height(), None)
+            doc.layers[0].image = img.convertToFormat(imageops.WORK_FORMAT)
+            self.add_document(doc)
+        else:
+            self._add_image_layer(img, "pasted")
+
+    # ================================================================== image
+    def resize_image(self):
+        dlg = ResizeDialog("Resize Image", self.doc.width, self.doc.height, with_anchor=False, parent=self)
+        if dlg.exec():
+            w, h = dlg.chosen_size()
+            self.doc.transform_all(lambda img: img.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                                          Qt.TransformationMode.SmoothTransformation),
+                                   "Resize image", (w, h))
+
+    def canvas_size(self):
+        dlg = ResizeDialog("Canvas Size", self.doc.width, self.doc.height, with_anchor=True, parent=self)
+        if dlg.exec():
+            self.doc.resize_canvas(*dlg.chosen_size(), *dlg.anchor_xy())
+
+    def crop(self):
+        if self.doc.selection is None:
+            self.statusBar().showMessage("Make a selection first (Select tool, M).", 3000)
+            return
+        self.doc.crop(self.doc.selection)
+
+    def _rotate(self, deg):
+        name = {90: "Rotate 90° CW", -90: "Rotate 90° CCW", 180: "Rotate 180°"}[deg]
+        self.doc.transform_all(lambda img: img.transformed(QTransform().rotate(deg)), name)
+
+    # ================================================================== filters
+    def run_pil_op(self, fn, name: str, params: dict):
+        if self.doc is None:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.doc.apply_to_layer(
+                lambda region: imageops.pil_to_qimage(fn(imageops.qimage_to_pil(region), **params)), name)
+        except Exception as exc:
+            traceback.print_exc()
+            QMessageBox.critical(self, APP_TITLE, f"{name} failed:\n\n{exc}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"Applied {name}", 2500)
+
+    def _menu_filter(self, name, fn, specs):
+        if not specs:
+            self.run_pil_op(fn, name, {})
+        else:
+            self.open_panel("Effects" if name in imageops.EFFECTS else "Filters")
+
+    # ================================================================== help
+    def about(self):
+        QMessageBox.about(self, "About Magical Pillow",
+                          "<h2>Magical Pillow</h2><p>Yet another image editing software.</p>"
+                          "<p>Built with PySide6 and Pillow.</p>")
+
+    def show_shortcuts(self):
+        rows = "".join(f"<tr><td><b>{key}</b></td><td>{label}</td></tr>" for label, key in TOOLS.values())
+        QMessageBox.information(
+            self, "Keyboard Shortcuts",
+            "<table cellspacing=4>" + rows +
+            "<tr><td><b>[ / ]</b></td><td>Brush size</td></tr>"
+            "<tr><td><b>X</b></td><td>Swap pen/fill colors</td></tr>"
+            "<tr><td><b>Space + drag</b></td><td>Pan (also middle mouse)</td></tr>"
+            "<tr><td><b>Ctrl + wheel</b></td><td>Zoom</td></tr>"
+            "<tr><td><b>Shift</b></td><td>Constrain line angle / square shapes</td></tr>"
+            "<tr><td><b>Esc</b></td><td>Cancel stroke / deselect</td></tr></table>")
+
+
+def _filled(region, color):
+    out = new_image(region.width(), region.height())
+    p = QPainter(out)
+    p.drawImage(0, 0, region)
+    p.fillRect(out.rect(), color)
+    p.end()
+    return out

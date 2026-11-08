@@ -1,0 +1,50 @@
+# Magical Pillow
+
+Yet another image editing software, written in Python with **PySide6** (Qt) and **Pillow**.
+
+## Running
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+python main.py                 # welcome screen
+python main.py photo.png       # open files directly (images or .mpillow projects)
+```
+
+Requires Python 3.10+.
+
+## Features
+
+- Projects with presets for **Display**, **Printing** (paper size + DPI) and **Photography** (megapixels)
+- **Layers**: add, delete, duplicate, reorder, rename, hide, opacity, merge down, flatten
+- **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, pan
+- Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
+- **Filters** (blur, sharpen, edges, emboss, …), **effects** (pixelate, noise, vignette, …) and
+  **color adjustment** with live preview — all restricted to the selection if there is one
+- **Transformations**: rotate, flip, resize image, canvas size, crop to selection
+- Clipboard: cut / copy / copy merged / paste as new layer
+- **Undo/redo** with a History panel, **histogram & image stats**, color palette
+- Save as `.mpillow` (zip of PNG layers); export to PNG, JPEG, WebP, BMP, TIFF
+
+Not implemented yet: Animations, AI tools.
+
+## Shortcuts
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| B | Brush | G | Fill |
+| E | Eraser | I | Color picker |
+| L | Line | T | Text |
+| R | Rectangle | M | Select |
+| O | Ellipse | H | Pan |
+| `[` / `]` | Brush size | X | Swap pen/fill colors |
+| Space + drag / middle mouse | Pan | Ctrl + wheel | Zoom |
+| Shift (while drawing) | Constrain angle / square | Esc | Cancel stroke / deselect |
+
+Press **F1** in the app for the full list.
+
+## Documentation
+
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for how the code works.
