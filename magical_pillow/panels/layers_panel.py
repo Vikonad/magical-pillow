@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QPointF, QRect, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHBoxLayout, QLabel, QListWidget,
-                               QListWidgetItem, QPushButton, QSlider, QStyle, QStyledItemDelegate,
+                               QListWidgetItem, QPushButton, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
                                QVBoxLayout, QWidget)
 
 from .tool_panels import _title
@@ -178,6 +178,9 @@ class LayersPanel(QWidget):
                 b.setText("")
             b.setToolTip(a[key].text().replace("&", ""))
             b.clicked.connect(a[key].trigger)
+            # Ignore each button's preferred width so equal stretch gives equal widths
+            # (text buttons otherwise claim more room than icon-only ones).
+            b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             row.addWidget(b, 1)
             self.buttons.append(b)
         lay.addLayout(row)
