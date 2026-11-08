@@ -11,19 +11,21 @@ from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QPainter, QTransform, QUndoGroup
-from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QGridLayout, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QStackedWidget, QTabWidget, QUndoView,
+from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QGridLayout, QInputDialog, QLabel,
+                               QMainWindow, QMessageBox, QPushButton, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
 from . import imageops
 from .canvas import CanvasView
 from .dialogs import NewProjectDialog, ResizeDialog
-from .document import PROJECT_EXT, Document, Layer, new_image
+from .document import Document, Layer, new_image
+from .panels.branches_panel import BranchesPanel
 from .panels.info_panels import AnalysisPanel, UtilityTab
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
 from .panels.tool_panels import (ColorsPanel, CursorInfoPanel, DrawingPanel, EffectsPanel, FiltersPanel,
                                  PlaceholderPanel, TransformPanel, UtilityPanel)
+from .project import FIRST_BRANCH, PROJECT_EXT, Project
 from .tools import TOOLS, ToolState
 
 APP_TITLE = "Magical Pillow"
@@ -67,8 +69,51 @@ def flip(img, horizontal: bool):
     return img.mirrored(horizontal, not horizontal)
 
 
+class ProjectView(QStackedWidget):
+    """The contents of one project tab: a canvas per branch, showing the current branch.
+
+    Canvases are made the first time a branch is shown (by `make_canvas`), so each branch
+    keeps its own zoom and scroll position.
+    """
+    branch_shown = Signal()
+
+    def __init__(self, project: Project, make_canvas):
+        super().__init__()
+        self.project = project
+        self._make_canvas = make_canvas
+        self._canvases: dict[int, CanvasView] = {}     # id(Document) -> canvas
+        project.current_changed.connect(self._show)
+        self._show(project.doc)
+
+    @property
+    def canvas(self) -> CanvasView:
+        return self._canvases[id(self.project.doc)]
+
+    def canvases(self) -> list[CanvasView]:
+        return list(self._canvases.values())
+
+    def _show(self, doc: Document):
+        canvas = self._canvases.get(id(doc))
+        if canvas is None:
+            canvas = self._canvases[id(doc)] = self._make_canvas(doc)
+            self.addWidget(canvas)
+        self.setCurrentWidget(canvas)
+        self.branch_shown.emit()
+
+    def drop(self, doc: Document) -> CanvasView | None:
+        """Forget the canvas of a removed branch and return it (if one was made)."""
+        canvas = self._canvases.pop(id(doc), None)
+        if canvas is not None:
+            self.removeWidget(canvas)
+        return canvas
+
+    def dispose(self):
+        self.project.current_changed.disconnect(self._show)
+
+
 class MainWindow(QMainWindow):
-    document_changed = Signal(object)        # Document | None
+    document_changed = Signal(object)        # Document | None (the current branch)
+    project_changed = Signal(object)         # Project | None
     cursor_info = Signal(object, object)     # QPoint | None, QColor | None
 
     def __init__(self):
@@ -77,7 +122,8 @@ class MainWindow(QMainWindow):
         self.resize(1500, 900)
         self.tools = ToolState()
         self.undo_group = QUndoGroup(self)
-        self.doc: Document | None = None
+        self.project: Project | None = None
+        self.doc: Document | None = None         # the current branch of the current project
         self.canvas: CanvasView | None = None
         self.show_pixel_grid = True
         self.actions_by_name: dict[str, QAction] = {}
@@ -168,6 +214,11 @@ class MainWindow(QMainWindow):
         A("flip_layer_v", "Flip Layer Vertically", lambda: self._flip_layer(False))
         A("rotate_layer_180", "Rotate Layer 180°",
           lambda: self.doc.apply_to_layer(_rotate180, "Rotate layer", inverse=_rotate180))
+        # Branch
+        A("new_branch", "&New Branch…", self.new_branch, "Ctrl+Shift+B",
+          tip="Make a copy of this branch to try a variation (e.g. another size)")
+        A("rename_branch", "&Rename Branch…", self.rename_branch)
+        A("delete_branch", "&Delete Branch", self.delete_branch)
         # Tools (single-key shortcuts)
         for tid, (label, key) in TOOLS.items():
             A(f"tool_{tid}", label, lambda t=tid: self.tools.set_tool(t), key, needs_doc=False)
@@ -264,6 +315,8 @@ class MainWindow(QMainWindow):
         right_tabs = QTabWidget()
         self.layers_panel = LayersPanel(self)
         right_tabs.addTab(self.layers_panel, "Layers")
+        self.branches_panel = BranchesPanel(self)
+        right_tabs.addTab(self.branches_panel, "Branches")
         history = QUndoView(self.undo_group)
         history.setEmptyLabel("<original>")
         right_tabs.addTab(history, "History")
@@ -309,6 +362,9 @@ class MainWindow(QMainWindow):
                         "flip_image_h", "flip_image_v", None, "flatten"])
         menu("&Layer", ["new_layer", "duplicate_layer", "delete_layer", None, "layer_up", "layer_down",
                         "merge_down", None, "flip_layer_h", "flip_layer_v", "rotate_layer_180"])
+        self.branch_menu = menu("&Branch", ["new_branch", "rename_branch", "delete_branch"])
+        self.branch_menu.aboutToShow.connect(self._fill_branch_menu)
+        self._branch_switch_actions: list[QAction] = []
         fm = mb.addMenu("Filte&rs")
         for name, (fn, specs) in imageops.FILTERS.items():
             act = fm.addAction(name + ("…" if specs else ""))
@@ -387,25 +443,37 @@ class MainWindow(QMainWindow):
 
     def set_pixel_grid(self, on: bool):
         self.show_pixel_grid = on
-        for i in range(self.tabs.count()):
-            c = self.tabs.widget(i)
-            c.show_pixel_grid = on
-            c.update()
+        for view in self._views():
+            for c in view.canvases():
+                c.show_pixel_grid = on
+                c.update()
 
-    # ================================================================== documents
-    def add_document(self, doc: Document):
+    # ================================================================== projects and branches
+    def _views(self) -> list[ProjectView]:
+        return [self.tabs.widget(i) for i in range(self.tabs.count())]
+
+    def _view_of(self, project: Project) -> ProjectView | None:
+        return next((v for v in self._views() if v.project is project), None)
+
+    def add_project(self, project: Project):
+        view = ProjectView(project, self._make_canvas)
+        # Bound methods (not lambdas capturing the view), so closing a tab frees everything.
+        view.branch_shown.connect(self._on_branch_shown)
+        project.meta_changed.connect(self._on_project_meta)
+        project.branches_changed.connect(self._on_project_meta)
+        idx = self.tabs.addTab(view, "")
+        self._update_tab_title(view)
+        self.tabs.setCurrentIndex(idx)
+        view.canvas.setFocus()
+
+    def _make_canvas(self, doc: Document) -> CanvasView:
         canvas = CanvasView(doc, self.tools)
         canvas.show_pixel_grid = self.show_pixel_grid
-        # Bound methods (not lambdas capturing the canvas), so closing a tab frees everything.
         canvas.zoom_changed.connect(self._on_canvas_zoom)
         canvas.cursor_info.connect(self._on_cursor)
         canvas.message.connect(self._on_canvas_message)
-        canvas.doc_meta_changed.connect(self._on_canvas_meta)
         self.undo_group.addStack(doc.undo_stack)
-        idx = self.tabs.addTab(canvas, doc.display_name())
-        self.tabs.setTabToolTip(idx, str(doc.path) if doc.path else doc.name)
-        self.tabs.setCurrentIndex(idx)
-        canvas.setFocus()
+        return canvas
 
     def _on_canvas_zoom(self, _zoom: float):
         self._update_status(self.sender())
@@ -413,30 +481,49 @@ class MainWindow(QMainWindow):
     def _on_canvas_message(self, msg: str):
         self.statusBar().showMessage(msg, 4000)
 
-    def _on_canvas_meta(self):
-        self._update_tab_title(self.sender())
+    def _on_project_meta(self):
+        view = self._view_of(self.sender())
+        if view is not None:
+            self._update_tab_title(view)
 
-    def _update_tab_title(self, canvas: CanvasView):
-        i = self.tabs.indexOf(canvas)
+    def _on_branch_shown(self):
+        view = self.sender()
+        if view is self.tabs.currentWidget():
+            self._on_tab_changed(self.tabs.currentIndex())
+        self._update_tab_title(view)
+
+    def _update_tab_title(self, view: ProjectView):
+        i = self.tabs.indexOf(view)
+        project = view.project
         if i >= 0:
-            self.tabs.setTabText(i, canvas.doc.display_name())
-            self.tabs.setTabToolTip(i, str(canvas.doc.path) if canvas.doc.path else canvas.doc.name)
-        if canvas is self.canvas:
+            text = project.display_name()
+            if len(project.branches) > 1:
+                text += f" · {project.doc.name}"
+            self.tabs.setTabText(i, text)
+            self.tabs.setTabToolTip(i, str(project.path) if project.path else project.name)
+        if project is self.project:
             self._update_title()
 
     def _update_title(self):
-        self.setWindowTitle(f"{self.doc.display_name()} — {APP_TITLE}" if self.doc else APP_TITLE)
+        if self.project is None:
+            self.setWindowTitle(APP_TITLE)
+        else:
+            self.setWindowTitle(f"{self.project.display_name()} — {self.doc.name} — {APP_TITLE}")
 
     def _on_tab_changed(self, index: int):
-        canvas = self.tabs.widget(index) if index >= 0 else None
-        self.canvas = canvas
-        self.doc = canvas.doc if canvas else None
-        self.central.setCurrentIndex(1 if canvas else 0)
+        view = self.tabs.widget(index) if index >= 0 else None
+        project_switched = (view.project if view else None) is not self.project
+        self.project = view.project if view else None
+        self.canvas = view.canvas if view else None
+        self.doc = self.canvas.doc if view else None
+        self.central.setCurrentIndex(1 if view else 0)
         self.undo_group.setActiveStack(self.doc.undo_stack if self.doc else None)
         for a in self._doc_actions:
             a.setEnabled(self.doc is not None)
         self._update_title()
-        self._update_status(canvas)
+        self._update_status(self.canvas)
+        if project_switched:
+            self.project_changed.emit(self.project)
         self.document_changed.emit(self.doc)
 
     def _update_status(self, canvas):
@@ -453,27 +540,90 @@ class MainWindow(QMainWindow):
         self.pos_label.setText(f"{pt.x()}, {pt.y()}" if pt is not None else "")
         self.cursor_info.emit(pt, color)
 
+    def switch_branch(self, index: int):
+        if self.project is not None:
+            self.project.set_current(index)
+            self.canvas.setFocus()
+
+    def new_branch(self):
+        name, ok = QInputDialog.getText(
+            self, "New Branch", f"A copy of “{self.doc.name}” is made. You can then change it (resize it, "
+                                f"edit it, …)\nwithout affecting “{self.doc.name}”.\n\nBranch name:",
+            text=self.project.unique_branch_name())
+        if ok:
+            self.project.new_branch(name)
+            self.statusBar().showMessage(f"Created branch “{self.doc.name}”", 3000)
+
+    def rename_branch(self, index: int | None = None):
+        index = self.project.current if index is None else index
+        old = self.project.branches[index].name
+        name, ok = QInputDialog.getText(self, "Rename Branch", "Branch name:", text=old)
+        if ok:
+            self.project.rename_branch(index, name)
+
+    def delete_branch(self, index: int | None = None):
+        project = self.project
+        index = project.current if index is None else index
+        if len(project.branches) <= 1:
+            self.statusBar().showMessage("A project needs at least one branch.", 3000)
+            return
+        name = project.branches[index].name
+        r = QMessageBox.question(self, APP_TITLE, f"Delete the branch “{name}”?\n\nThis can't be undone.",
+                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                 QMessageBox.StandardButton.Cancel)
+        if r != QMessageBox.StandardButton.Yes:
+            return
+        view = self._view_of(project)
+        doc = project.remove_branch(index)
+        self._discard(doc, view.drop(doc))
+        QTimer.singleShot(250, release_memory)
+
+    def _discard(self, doc: Document, canvas: CanvasView | None):
+        """Free a branch (and its canvas) that is no longer shown anywhere."""
+        self.undo_group.removeStack(doc.undo_stack)
+        if canvas is not None:
+            canvas.dispose()
+            canvas.deleteLater()
+        doc.dispose()
+        doc.deleteLater()
+
+    def _fill_branch_menu(self):
+        """List the branches at the bottom of the Branch menu, to switch between them."""
+        for a in self._branch_switch_actions:
+            self.branch_menu.removeAction(a)
+            a.deleteLater()
+        self._branch_switch_actions = []
+        if self.project is None:
+            return
+        self._branch_switch_actions.append(self.branch_menu.addSeparator())
+        for i, doc in enumerate(self.project.branches):
+            a = self.branch_menu.addAction(f"{doc.name}    ({doc.width} × {doc.height})")
+            a.setCheckable(True)
+            a.setChecked(i == self.project.current)
+            a.triggered.connect(lambda _=False, i=i: self.switch_branch(i))
+            self._branch_switch_actions.append(a)
+
     def close_tab(self, index: int) -> bool:
         if index < 0:
             return True
-        canvas = self.tabs.widget(index)
-        doc = canvas.doc
-        if doc.is_dirty:
+        view = self.tabs.widget(index)
+        project = view.project
+        if project.is_dirty:
             self.tabs.setCurrentIndex(index)
             r = QMessageBox.question(
-                self, APP_TITLE, f"“{doc.name}” has unsaved changes. Save before closing?",
+                self, APP_TITLE, f"“{project.name}” has unsaved changes. Save before closing?",
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
                 QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
             if r == QMessageBox.StandardButton.Cancel:
                 return False
             if r == QMessageBox.StandardButton.Save and not self.save():
                 return False
-        self.undo_group.removeStack(doc.undo_stack)
+        view.dispose()
         self.tabs.removeTab(index)
-        canvas.dispose()
-        doc.dispose()
-        canvas.deleteLater()
-        doc.deleteLater()
+        for doc in list(project.branches):
+            self._discard(doc, view.drop(doc))
+        view.deleteLater()
+        project.deleteLater()
         # Run after Qt has processed the deferred deletions above.
         QTimer.singleShot(250, release_memory)
         return True
@@ -492,10 +642,11 @@ class MainWindow(QMainWindow):
             self.create_project(dlg.project_name(), *dlg.project_size(), dlg.background())
 
     def create_project(self, name, w, h, background):
-        doc = Document(name, w, h, background)
+        project = Project.new(name, w, h, background)
+        doc = project.doc
         doc.layers.append(Layer("layer 1", new_image(w, h)))
         doc.active = 1
-        self.add_document(doc)
+        self.add_project(project)
 
     def open_dialog(self):
         flt = f"Projects and images (*{PROJECT_EXT} {_image_filter()});;Magical Pillow Project (*{PROJECT_EXT});;" \
@@ -506,29 +657,30 @@ class MainWindow(QMainWindow):
 
     def open_path(self, path) -> bool:
         path = Path(path)
-        for i in range(self.tabs.count()):
-            if self.tabs.widget(i).doc.path == path:
+        for i, view in enumerate(self._views()):
+            if view.project.path == path:
                 self.tabs.setCurrentIndex(i)
                 return True
         try:
-            doc = Document.load(path) if path.suffix.lower() == PROJECT_EXT else Document.from_image(path)
+            project = Project.load(path) if path.suffix.lower() == PROJECT_EXT else Project.from_image(path)
         except Exception as exc:
             QMessageBox.critical(self, APP_TITLE, f"Could not open {path.name}:\n\n{exc}")
             return False
-        self.add_document(doc)
+        self.add_project(project)
         return True
 
     def save(self) -> bool:
-        if self.doc is None:
+        if self.project is None:
             return False
-        if self.doc.path is None or self.doc.path.suffix.lower() != PROJECT_EXT:
+        if self.project.path is None or self.project.path.suffix.lower() != PROJECT_EXT:
             return self.save_as()
-        return self._save_to(self.doc.path)
+        return self._save_to(self.project.path)
 
     def save_as(self) -> bool:
-        if self.doc is None:
+        if self.project is None:
             return False
-        start = str(self.doc.path.with_suffix(PROJECT_EXT)) if self.doc.path else f"{self.doc.name}{PROJECT_EXT}"
+        p = self.project
+        start = str(p.path.with_suffix(PROJECT_EXT)) if p.path else f"{p.name}{PROJECT_EXT}"
         path, _ = QFileDialog.getSaveFileName(self, "Save Project", start, f"Magical Pillow Project (*{PROJECT_EXT})")
         if not path:
             return False
@@ -539,7 +691,7 @@ class MainWindow(QMainWindow):
 
     def _save_to(self, path: Path) -> bool:
         try:
-            self.doc.save(path)
+            self.project.save(path)
         except Exception as exc:
             QMessageBox.critical(self, APP_TITLE, f"Could not save:\n\n{exc}")
             return False
@@ -547,10 +699,13 @@ class MainWindow(QMainWindow):
         return True
 
     def export(self):
+        """Export the current branch."""
         filters = {"PNG (*.png)": ".png", "JPEG (*.jpg *.jpeg)": ".jpg", "WebP (*.webp)": ".webp",
                    "BMP (*.bmp)": ".bmp", "TIFF (*.tif *.tiff)": ".tif"}
-        start = str((self.doc.path.parent if self.doc.path else Path.cwd()) / f"{self.doc.name}.png")
-        path, chosen = QFileDialog.getSaveFileName(self, "Export Image", start, ";;".join(filters))
+        p = self.project
+        stem = p.name if len(p.branches) == 1 else f"{p.name} - {self.doc.name}"
+        start = str((p.path.parent if p.path else Path.cwd()) / f"{stem}.png")
+        path, chosen = QFileDialog.getSaveFileName(self, f"Export Image ({self.doc.name})", start, ";;".join(filters))
         if not path:
             return
         path = Path(path)
@@ -611,9 +766,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("The clipboard does not contain an image.", 3000)
             return
         if self.doc is None:
-            doc = Document("Pasted image", img.width(), img.height(), None)
-            doc.layers[0].image = img.convertToFormat(imageops.WORK_FORMAT)
-            self.add_document(doc)
+            layer = Layer("canvas", img.convertToFormat(imageops.WORK_FORMAT))
+            self.add_project(Project("Pasted image", Document(FIRST_BRANCH, img.width(), img.height(),
+                                                              layers=[layer])))
         else:
             self._add_image_layer(img, "pasted")
 

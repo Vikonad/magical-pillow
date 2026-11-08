@@ -25,10 +25,12 @@ Requires Python 3.10+.
   **color adjustment** with live preview — all restricted to the selection if there is one
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer
+- **Branches**: keep variations of a design in one project file, e.g. an Instagram post plus
+  a reel cover and a YouTube thumbnail made from it, each with its own size, layers and history
 - **Unlimited undo/redo** with a History panel. The history remembers what you did (stroke
   points, filter settings…) instead of copies of the image, so it uses very little memory
 - **Histogram & image stats**, color palette
-- Save as `.mpillow` (zip of PNG layers); export to PNG, JPEG, WebP, BMP, TIFF
+- Save as `.mpillow` (zip of PNG layers, all branches); export to PNG, JPEG, WebP, BMP, TIFF
 
 Not implemented yet: Animations, AI tools.
 

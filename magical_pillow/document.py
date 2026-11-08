@@ -15,20 +15,16 @@ See docs/ARCHITECTURE.md, "Undo / redo".
 """
 from __future__ import annotations
 
-import json
 import time
-import zipfile
 import zlib
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QUndoCommand, QUndoStack
 
 from .imageops import WORK_FORMAT
 from .strokes import STROKE_NAMES, StrokeStyle, draw_shape, shape_bounds, stroke_shape
 
-PROJECT_EXT = ".mpillow"
 CHECKPOINT_COST = 0.25                     # max seconds of replay before a new checkpoint is taken
 CHECKPOINT_EVERY = 64                      # ... or after this many steps
 CHECKPOINT_BUDGET = 256 * 1024 * 1024      # bytes of pixel data checkpoints may hold
@@ -95,7 +91,7 @@ class Document(QObject):
     layers_changed = Signal()      # structure / properties / active layer changed
     size_changed = Signal()
     selection_changed = Signal()
-    meta_changed = Signal()        # name, path, clean state
+    meta_changed = Signal()        # clean state (saved / unsaved)
 
     layers = _lazy("layers")
     width = _lazy("width")
@@ -103,7 +99,10 @@ class Document(QObject):
     active = _lazy("active")
     selection = _lazy("selection")
 
-    def __init__(self, name: str, width: int, height: int, background: QColor | None = QColor("white")):
+    def __init__(self, name: str, width: int, height: int, background: QColor | None = QColor("white"),
+                 layers: list[Layer] | None = None, active: int = 0):
+        """`name` is the branch name (see project.py). Pass `layers` to start from existing
+        layers instead of one filled with `background`."""
         super().__init__()
         # Undo/redo is lazy: undoing only records the target step in `_pending`; the state is
         # rebuilt the first time something reads the document. Jumping back 20 steps in the
@@ -113,11 +112,10 @@ class Document(QObject):
         self._notify_queued = False
         self._compact_queued = False
         self.name = name
-        self.path: Path | None = None
         self._width = width
         self._height = height
-        self._layers: list[Layer] = [Layer("canvas", new_image(width, height, background))]
-        self._active = 0
+        self._layers: list[Layer] = layers or [Layer("canvas", new_image(width, height, background))]
+        self._active = max(0, min(active, len(self._layers) - 1))
         self._selection: QRect | None = None
         self._shown = ((width, height), None)   # size/selection the views last heard about
         # Optional live-preview replacement for one layer: (index, image)
@@ -152,9 +150,6 @@ class Document(QObject):
     @property
     def is_dirty(self) -> bool:
         return not self.undo_stack.isClean()
-
-    def display_name(self) -> str:
-        return self.name + (" *" if self.is_dirty else "")
 
     def work_rect(self) -> QRect:
         """Area operations apply to: the selection if any, else the whole image."""
@@ -194,6 +189,12 @@ class Document(QObject):
                 p.drawImage(0, 0, layer.image)
         p.end()
         return out
+
+    def fork(self, name: str) -> "Document":
+        """A new, independent document that starts as a copy of this one, with an empty
+        history. Cheap: the layers share pixels until one side changes them."""
+        return Document(name, self.width, self.height, layers=[l.clone() for l in self.layers],
+                        active=self.active)
 
     # ------------------------------------------------------------------ state snapshots
     def snapshot(self) -> DocState:
@@ -483,64 +484,6 @@ class Document(QObject):
         if rect.isEmpty():
             return
         self.transform_all(lambda img: img.copy(rect), "Crop", (rect.width(), rect.height()))
-
-    # ------------------------------------------------------------------ persistence
-    def save(self, path: Path):
-        path = Path(path)
-        manifest = {"format": "magical-pillow", "version": 1, "name": self.name,
-                    "width": self.width, "height": self.height, "active": self.active, "layers": []}
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for i, layer in enumerate(self.layers):
-                fname = f"layers/{i:03d}.png"
-                zf.writestr(fname, _png_bytes(layer.image), compress_type=zipfile.ZIP_STORED)
-                manifest["layers"].append({"name": layer.name, "visible": layer.visible,
-                                           "opacity": layer.opacity, "file": fname})
-            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
-            zf.writestr("preview.png", _png_bytes(self.composite().scaled(
-                256, 256, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)), compress_type=zipfile.ZIP_STORED)
-        self.path = path
-        self.name = path.stem
-        self.undo_stack.setClean()
-        self.meta_changed.emit()
-
-    @classmethod
-    def load(cls, path: Path) -> "Document":
-        path = Path(path)
-        with zipfile.ZipFile(path) as zf:
-            m = json.loads(zf.read("manifest.json"))
-            if m.get("format") != "magical-pillow":
-                raise ValueError("Not a Magical Pillow project")
-            doc = cls(m.get("name", path.stem), int(m["width"]), int(m["height"]))
-            layers = []
-            for entry in m["layers"]:
-                img = QImage.fromData(zf.read(entry["file"]), "PNG").convertToFormat(WORK_FORMAT)
-                layers.append(Layer(entry["name"], img, entry.get("visible", True), entry.get("opacity", 1.0)))
-        if not layers:
-            raise ValueError("Project contains no layers")
-        doc.layers = layers
-        doc.active = min(m.get("active", 0), len(layers) - 1)
-        doc.path = path
-        doc.name = path.stem
-        return doc
-
-    @classmethod
-    def from_image(cls, path: Path) -> "Document":
-        img = QImage(str(path))
-        if img.isNull():
-            raise ValueError(f"Could not read image: {path}")
-        doc = cls(Path(path).stem, img.width(), img.height())
-        doc.layers = [Layer("canvas", img.convertToFormat(WORK_FORMAT))]
-        return doc
-
-
-def _png_bytes(img: QImage) -> bytes:
-    ba = QByteArray()
-    buf = QBuffer(ba)
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    img.save(buf, "PNG")
-    buf.close()
-    return bytes(ba.data())
-
 
 
 # ---------------------------------------------------------------------- undo actions

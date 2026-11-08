@@ -40,13 +40,17 @@ The app follows a simple **model / view** split:
 - **`Document`** is the *model*: the image size, a list of layers (each a `QImage`),
   the active layer, the selection and an undo stack. It knows nothing about widgets.
   When it changes, it emits Qt **signals** (`changed`, `layers_changed`, …).
+- **`Project`** is what a tab and a `.mpillow` file hold: a name, a path and one or more
+  **branches**. Each branch is a complete `Document`; one is *current* (shown). See
+  [Branches](#branches) below.
 - **`CanvasView`** is the *view + controller* for one document: it paints the layers and
   turns mouse input into edits on the document.
 - **`ToolState`** is a single shared object holding "what tool is selected and with what
   settings" (pen color, width, font, …). All canvases and panels read it.
 - **`MainWindow`** owns everything, creates the menus/actions, and keeps track of which
-  document is *current* (the visible tab). When the current document changes it emits
-  `document_changed(doc)` so panels can re-attach to the new document.
+  document is *current* (the current branch of the visible tab). When the current document
+  changes it emits `document_changed(doc)` so panels can re-attach to the new document
+  (and `project_changed(project)` when the tab changes).
 - **Panels** are plain widgets that show/edit state. They never store pixel data.
 
 The golden rule: **pixels only change through `Document` methods** (or the canvas while a
@@ -62,8 +66,9 @@ main.py                     entry point:  python main.py [files…]
 magical_pillow/
 ├── __main__.py             also lets you run:  python -m magical_pillow
 ├── app.py                  QApplication setup, app icon (drawn in code), WelcomeWindow
-├── main_window.py          MainWindow: menus, actions, docks, tabs, file/edit/image ops
-├── document.py             Document, Layer, undo history (actions + checkpoints), .mpillow save/load
+├── main_window.py          MainWindow (menus, actions, docks, tabs, file/edit/image ops), ProjectView
+├── project.py              Project: the branches of one file, .mpillow save/load
+├── document.py             Document, Layer, undo history (actions + checkpoints)
 ├── canvas.py               CanvasView: rendering, zoom/pan, all mouse tools
 ├── strokes.py              how brush/eraser/line/rect/ellipse strokes are drawn (shared by canvas + undo)
 ├── tools.py                ToolState + the tool list + pen style tables
@@ -75,6 +80,7 @@ magical_pillow/
     │                       Transformations, Analysis (cursor info), Utility, placeholders
     ├── text_panel.py       bottom "Text" panel
     ├── layers_panel.py     right "Layers" tab
+    ├── branches_panel.py   right "Branches" tab
     └── info_panels.py      right "Analysis" (histogram) and "Utility" (palette) tabs
 ```
 
@@ -82,6 +88,7 @@ Dependency direction (arrows = "imports"):
 
 ```
 app ─► main_window ─► canvas ─► document ─► imageops
+                  ├─► project ───────┤
                   ├─► dialogs        ▲
                   ├─► panels/* ──────┘ (panels import imageops/tools/widgets, never main_window)
                   └─► tools
@@ -132,7 +139,7 @@ The code relies on this everywhere:
 | `layers_changed()` | layer list/props/active layer changed | Layers panel (rebuild, debounced), Analysis |
 | `size_changed()` | width/height changed (crop, rotate, resize) | canvas (refit), status bar |
 | `selection_changed()` | selection rectangle changed | canvas (marching ants), Analysis panel |
-| `meta_changed()` | name/path/"unsaved" state changed | tab title, window title (via the canvas) |
+| `meta_changed()` | saved/unsaved state changed | relayed by `Project.meta_changed` → tab and window title |
 
 ### Important methods
 
@@ -306,9 +313,7 @@ transparency instead of color).
 ### Signals the canvas emits
 
 `zoom_changed`, `cursor_info(point, color)` (feeds the status bar and Analysis panel),
-`color_picked`, `message(str)` (status bar text) and `doc_meta_changed` (a relay of the
-document's `meta_changed`, so the main window doesn't need to connect to the document
-directly).
+`color_picked` and `message(str)` (status bar text).
 
 ---
 
@@ -375,8 +380,10 @@ the Fill tool.
 ```
 ┌ menu bar ─────────────────────────────────────────────────────────────────┐
 ├ left dock ──────┬ central: QStackedWidget ─────────────┬ right dock ───────┤
-│ [Tools][AI]     │  page 0: "No project is open"        │ [Layers][History] │
-│ category buttons│  page 1: QTabWidget of CanvasViews   │ [Analysis][Utility│
+│ [Tools][AI]     │  page 0: "No project is open"        │ [Layers][Branches]│
+│ category buttons│  page 1: QTabWidget of ProjectViews  │ [History][Analysis│
+│                 │  (each a QStackedWidget of one       │ [Utility]         │
+│                 │   CanvasView per branch)             │                   │
 │ ─────────────── │                                      │                   │
 │ panel tabs      ├ bottom dock: [Text] ─────────────────┤                   │
 │ (Drawing, …)    │                                      │                   │
@@ -398,16 +405,39 @@ error box instead of crashing if something throws.
 
 ### Current document
 
-`self.doc` / `self.canvas` always point to the visible tab (or `None`).
-`_on_tab_changed` updates them, switches the undo group, enables/disables actions and
-emits **`document_changed(doc)`** — panels connect to that to re-attach.
+`self.project` is the visible tab's project; `self.doc` / `self.canvas` are its current
+branch and that branch's canvas (all `None` with no tab). `_on_tab_changed` updates them,
+switches the undo group to the branch's stack, enables/disables actions and emits
+**`document_changed(doc)`** — panels connect to that to re-attach. Switching branches
+goes through the same method (via `ProjectView.branch_shown`).
+
+### Branches
+
+A *branch* is a variation of the project, e.g. an Instagram post, plus "instagram reel
+cover" and "youtube thumbnail" branches made from it and resized. They live in one
+`.mpillow` file but are otherwise independent:
+
+- `Project.new_branch(name)` calls `Document.fork()`: a new `Document` with the same size
+  and (copy-on-write) layers and an **empty undo history**. It costs no memory until one of
+  the two branches is edited.
+- Each branch has its own size, layers, selection and undo stack. Undo never crosses
+  branches, and making/renaming/deleting a branch is **not** an undo step (it marks the
+  project unsaved through `Project._structure_dirty` instead).
+- The tab widget's pages are `ProjectView`s (`QStackedWidget`). A view makes a branch's
+  `CanvasView` the first time that branch is shown, via `MainWindow._make_canvas`, which also
+  adds the branch's undo stack to the undo group. Each branch keeps its own zoom/scroll.
+- Deleting a branch: `Project.remove_branch()` → `ProjectView.drop()` →
+  `MainWindow._discard()` (same teardown as closing a tab, for one branch).
+- UI: the **Branches** tab (`panels/branches_panel.py`) and the **Branch** menu, whose
+  bottom part lists the branches (rebuilt each time the menu opens). Export saves the
+  current branch, suggesting the file name "project - branch".
 
 ### Opening/closing projects
 
-- `add_document(doc)` creates the `CanvasView`, connects its signals to **bound methods**
-  of the window, registers the undo stack and adds the tab.
-- `close_tab(i)` asks to save if dirty, then tears everything down:
-  `canvas.dispose()`, `doc.dispose()`, `deleteLater()` both, and a moment later
+- `add_project(project)` creates the `ProjectView`, connects its signals to **bound
+  methods** of the window and adds the tab.
+- `close_tab(i)` asks to save if dirty (any branch), then tears everything down for every
+  branch: `canvas.dispose()`, `doc.dispose()`, `deleteLater()` both, and a moment later
   `release_memory()`. See next-but-one section for why.
 
 ---
@@ -443,7 +473,12 @@ clears it) and the text itself; all stored in `ToolState`.
   an event filter on the list's viewport (so they toggle visibility without selecting the
   row); double-click on the name renames. Both go through `doc.set_layer_props`, so they're
   undoable.
-- History — a stock `QUndoView` attached to the undo group (no custom code).
+- `BranchesPanel` — the project's branches (thumbnail · name · size, drawn by
+  `_BranchDelegate`). Click switches, double-click renames, buttons trigger the
+  `new_branch` / `rename_branch` / `delete_branch` actions. Only the current branch's
+  thumbnail is redrawn (400 ms after editing pauses), straight at thumbnail size.
+- History — a stock `QUndoView` attached to the undo group (no custom code). It shows the
+  current branch's history.
 - `AnalysisPanel` — histogram + stats, recomputed (debounced 300 ms) only while visible;
   big images are downscaled to ~1 MP first so it stays fast.
 - `UtilityTab` — color palette (left-click = pen color, right-click = shape fill color) and
@@ -467,15 +502,19 @@ Editing the width/height spin boxes switches the resolution combo to "Custom".
 **`.mpillow` file** = a normal **zip** file you can open with any archive tool:
 
 ```
-manifest.json        {"format": "magical-pillow", "version": 1, "name", "width", "height",
-                      "active", "layers": [{"name", "visible", "opacity", "file"}, …]}
-layers/000.png       bottom layer (full size, with alpha)
-layers/001.png       …
-preview.png          256-px thumbnail of the flattened image
+manifest.json        {"format": "magical-pillow", "version": 2, "name", "current",
+                      "branches": [{"name", "width", "height", "active",
+                                    "layers": [{"name", "visible", "opacity", "file"}, …]}, …]}
+layers/0000.png      a layer image (full size, with alpha), bottom layer first
+layers/0001.png      …
+preview.png          256-px thumbnail of the current branch, flattened
 ```
 
-`Document.save()` / `Document.load()` handle it. `Document.from_image()` opens a regular
-image as a one-layer project. Export (File → Export) flattens with `composite()` and
+A layer that is still identical in several branches (same `QImage.cacheKey()`) is written
+once and referenced by each; loading shares it again, so it stays one copy in memory.
+`Project.save()` / `Project.load()` handle it; `load()` also reads version 1 files (no
+`"branches"`: one image, which becomes the branch "main"). `Project.from_image()` opens a
+regular image as a one-layer project. Export (File → Export) flattens with `composite()` and
 adds a white background for formats without transparency (JPEG, BMP).
 
 ---
@@ -500,7 +539,7 @@ Rules this codebase follows:
    holds the actions. `Document.dispose()` breaks this by clearing the stack.
 3. When something holds a document, it must let go on `document_changed` — see how
    `LayersPanel.set_document` / `AnalysisPanel.set_document` disconnect from the old one.
-4. `close_tab` → `canvas.dispose()` + `doc.dispose()` + `deleteLater()`, then
+4. `close_tab` (and deleting a branch) → `canvas.dispose()` + `doc.dispose()` + `deleteLater()`, then
    `release_memory()` runs `gc.collect()` and glibc's `malloc_trim(0)` so the freed pages
    actually go back to the OS (otherwise the process keeps them for reuse and the system
    monitor still shows them).

@@ -46,7 +46,6 @@ class CanvasView(QWidget):
     cursor_info = Signal(object, object)   # QPoint | None, QColor | None
     color_picked = Signal(QColor)
     message = Signal(str)
-    doc_meta_changed = Signal()            # relays Document.meta_changed (name/path/dirty)
 
     def __init__(self, doc: Document, tools: ToolState, parent=None):
         super().__init__(parent)
@@ -73,7 +72,6 @@ class CanvasView(QWidget):
         doc.changed.connect(self._on_doc_changed)
         doc.size_changed.connect(self._on_size_changed)
         doc.selection_changed.connect(self._on_selection_changed)
-        doc.meta_changed.connect(self.doc_meta_changed)
         # Bound methods only: a lambda capturing `self` connected to the long-lived ToolState
         # would keep this canvas (and its whole document) alive forever.
         tools.changed.connect(self._on_tools_changed)
@@ -88,8 +86,7 @@ class CanvasView(QWidget):
                           (self.tools.tool_changed, self._on_tool_changed),
                           (self.doc.changed, self._on_doc_changed),
                           (self.doc.size_changed, self._on_size_changed),
-                          (self.doc.selection_changed, self._on_selection_changed),
-                          (self.doc.meta_changed, self.doc_meta_changed)):
+                          (self.doc.selection_changed, self._on_selection_changed)):
             try:
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
