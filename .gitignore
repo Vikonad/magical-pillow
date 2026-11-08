@@ -5,3 +5,4 @@ venv/
 *.mpillow
 references/
 .obsidian
+worklog/

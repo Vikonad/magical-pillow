@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QWidget
 
 from .document import Document
 from .imageops import flood_fill
-from .strokes import StrokeStyle, draw_shape, shape_bounds, stroke_shape
+from .strokes import BrushTrail, StrokeStyle, draw_shape, shape_bounds, stroke_shape
 from .tools import ToolState
 
 MIN_ZOOM, MAX_ZOOM = 0.02, 64.0
@@ -39,6 +39,7 @@ class _Stroke:
     points: list[QPointF] = field(default_factory=list)
     last_bounds: QRect = field(default_factory=QRect)
     constrain: bool = False
+    trail: BrushTrail | None = None      # brush/eraser: the points, made fast to redraw
 
 
 class CanvasView(QWidget):
@@ -303,18 +304,37 @@ class CanvasView(QWidget):
         working = before.copy()
         layer.image = working
         tool = self.tools.tool
-        self._stroke = _Stroke(tool, self.doc.active, before, working,
-                               StrokeStyle.from_tools(self.tools, tool == "eraser"), self.doc.work_rect(),
-                               [pt], constrain=constrain)
+        style = StrokeStyle.from_tools(self.tools, tool == "eraser")
+        s = self._stroke = _Stroke(tool, self.doc.active, before, working, style, self.doc.work_rect(),
+                                   [pt], constrain=constrain)
+        if tool in ("brush", "eraser"):
+            s.trail = BrushTrail(pt, style)
+            s.points = s.trail.points      # one list: the trail adds the points
         self._render_stroke()
 
     def _render_stroke(self):
-        s = self._stroke
-        kind, geom = stroke_shape(s.tool, s.points, s.constrain)
-        bounds = shape_bounds(kind, geom, s.style).intersected(self.doc.rect)
-        dirty = bounds.united(s.last_bounds) if not s.last_bounds.isNull() else bounds
-        dirty = dirty.intersected(self.doc.rect)
+        """Draw the stroke so far on the working image.
 
+        Brush/eraser strokes grow point by point, and adding a point only changes the end of
+        the path, so only that small area is redrawn (from the original pixels, with the
+        whole path, clipped). Redrawing the whole stroke each time made long strokes laggy.
+        The result is exactly what drawing the full path once gives, which is what the undo
+        history does when it replays the stroke.
+        """
+        s = self._stroke
+        if s.trail is not None and len(s.points) > 1:
+            dirty = s.trail.tail_rect().intersected(self.doc.rect)
+            kind, geom = "path", s.trail.path_near(dirty)
+            bounds = QRect()
+        else:
+            kind, geom = stroke_shape(s.tool, s.points, s.constrain)
+            bounds = shape_bounds(kind, geom, s.style).intersected(self.doc.rect)
+            dirty = bounds.united(s.last_bounds) if not s.last_bounds.isNull() else bounds
+            dirty = dirty.intersected(self.doc.rect)
+
+        s.last_bounds = bounds
+        if dirty.isEmpty():     # e.g. the brush is outside the image (and an empty source
+            return              # rectangle would make drawImage() copy the whole image)
         p = QPainter(s.working)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         p.drawImage(dirty.topLeft(), s.before, dirty)   # undo the previous preview of the shape
@@ -323,12 +343,25 @@ class CanvasView(QWidget):
             p.setClipRect(clip)
             draw_shape(p, kind, geom, s.style, s.tool == "eraser")
         p.end()
-
-        s.last_bounds = bounds
         self.doc.changed.emit(dirty)
 
     def _end_stroke(self):
         s, self._stroke = self._stroke, None
+        if s.trail is not None and len(s.points) > 1:
+            # The live preview was drawn piece by piece. That matches drawing the whole stroke
+            # at once except, rarely, by 1 level on a few pixels at the image edge (Qt's
+            # rasterizer). Draw it once in full, as the undo history will, so they agree.
+            kind, geom = s.trail.shape()
+            bounds = shape_bounds(kind, geom, s.style).intersected(self.doc.rect)
+            if not bounds.isEmpty():
+                p = QPainter(s.working)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                p.drawImage(bounds.topLeft(), s.before, bounds)
+                clip = bounds.intersected(s.clip)
+                if not clip.isEmpty():
+                    p.setClipRect(clip)
+                    draw_shape(p, kind, geom, s.style, s.tool == "eraser")
+                p.end()
         self.doc.commit_stroke(s.layer_index, s.tool, s.points, s.constrain, s.style, s.clip, s.before)
 
     def cancel_stroke(self):
@@ -395,7 +428,7 @@ class CanvasView(QWidget):
                 last = self._stroke.points[-1]
                 if (pt - last).manhattanLength() * self.zoom < 1.5:
                     return
-                self._stroke.points.append(pt)
+                self._stroke.trail.add(pt)
             else:
                 self._stroke.points[1:] = [pt]
             self._render_stroke()

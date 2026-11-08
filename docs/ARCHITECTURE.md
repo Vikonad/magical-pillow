@@ -291,17 +291,25 @@ This is the most "clever" part of the code, so here it is step by step:
 
 1. **Press** (`_begin_stroke`): keep `before = layer.image`, make `working = before.copy()`,
    and put `working` into the layer. Store the point list in a `_Stroke`.
-2. **Move** (`_render_stroke`): append the point, then
-   - rebuild the *whole* shape (a smoothed `QPainterPath` through all points for the brush,
-     or a line/rect/ellipse from first to last point),
-   - compute its bounding box (`bounds`),
-   - **restore** `working` from `before` inside `bounds ∪ previous bounds`,
-   - draw the shape again, clipped to that area and to the selection.
+2. **Move** (`_render_stroke`): add the point and redraw what changed.
+   - **Line / rectangle / ellipse**: rebuild the shape from the first to the last point,
+     **restore** `working` from `before` inside `bounds ∪ previous bounds`, and draw the
+     shape again, clipped to that area and to the selection.
+   - **Brush / eraser** (`strokes.BrushTrail`): a new point only changes the *end* of the
+     smoothed path, so only that small area (`tail_rect()`, the last three points plus the
+     pen's reach) is restored from `before` and redrawn. Qt would still turn the whole path
+     into an outline on every move, which got laggy on long strokes, so
+     `path_near(rect)` passes it only the path segments that can reach that area (found
+     with a small grid of segment bounding boxes). The result is the same as drawing the
+     whole path, so dash patterns stay continuous and semi-transparent strokes don't darken
+     where they cross themselves. Dashed pens use the whole path (their dashes depend on
+     everything before). The time per move no longer grows with the stroke length.
 
-   Redrawing the whole stroke each time (instead of adding little segments) is what makes
-   dash patterns continuous and semi-transparent strokes not darken where segments overlap.
    Restoring only the dirty rectangle keeps it fast on big images.
-3. **Release** (`_end_stroke`): `doc.commit_stroke(...)` records a `StrokeAction` with the
+3. **Release** (`_end_stroke`): a brush/eraser stroke is drawn once more in full, exactly as
+   the undo history draws it. (The piece-by-piece preview can differ from that by 1 level
+   on a few pixels at the image edge, because of how Qt rasterizes shapes that go far
+   outside the image.) Then `doc.commit_stroke(...)` records a `StrokeAction` with the
    points and the `StrokeStyle` captured at the press — no pixels. The shape-building and
    drawing functions live in `strokes.py` so the history can redraw the stroke later with
    exactly the same result.
