@@ -168,6 +168,10 @@ class LayersPanel(QWidget):
         self.buttons = []
         # (action, text, theme icon names to try). If the icon theme has none of the
         # icons (e.g. outside Linux), the button falls back to its text.
+        add = QPushButton("Add new layer")
+        add.clicked.connect(a["new_layer"].trigger)
+        lay.addWidget(add)
+        self.buttons.append(add)
         for key, text, icons in (("layer_up", "▲", ()), ("layer_down", "▼", ()),
                                  ("duplicate_layer", "Duplicate", ("edit-duplicate", "edit-copy")),
                                  ("delete_layer", "Delete layer", ("edit-delete", "user-trash"))):
@@ -184,10 +188,6 @@ class LayersPanel(QWidget):
             row.addWidget(b, 1)
             self.buttons.append(b)
         lay.addLayout(row)
-        add = QPushButton("Add new layer")
-        add.clicked.connect(a["new_layer"].trigger)
-        lay.addWidget(add)
-        self.buttons.append(add)
 
         self._timer = QTimer(self, singleShot=True, interval=120, timeout=self.rebuild)
         win.document_changed.connect(self.set_document)
