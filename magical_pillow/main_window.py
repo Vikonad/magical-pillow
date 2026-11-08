@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import inspect
+import random
 import sys
 import traceback
 from pathlib import Path
@@ -152,8 +154,8 @@ class MainWindow(QMainWindow):
         A("rotate_cw", "Rotate 90° &Clockwise", lambda: self._rotate(90))
         A("rotate_ccw", "Rotate 90° Counter-clock&wise", lambda: self._rotate(-90))
         A("rotate_180", "Rotate &180°", lambda: self._rotate(180))
-        A("flip_image_h", "Flip &Horizontally", lambda: self.doc.transform_all(lambda i: flip(i, True), "Flip horizontally"))
-        A("flip_image_v", "Flip &Vertically", lambda: self.doc.transform_all(lambda i: flip(i, False), "Flip vertically"))
+        A("flip_image_h", "Flip &Horizontally", lambda: self._flip_image(True))
+        A("flip_image_v", "Flip &Vertically", lambda: self._flip_image(False))
         A("flatten", "F&latten Image", lambda: self.doc.flatten())
         # Layer
         A("new_layer", "&New Layer", lambda: self.doc.add_layer(), "Ctrl+Shift+N")
@@ -162,10 +164,10 @@ class MainWindow(QMainWindow):
         A("layer_up", "Move Layer &Up", lambda: self.doc.move_layer(1), "Ctrl+]")
         A("layer_down", "Move Layer Do&wn", lambda: self.doc.move_layer(-1), "Ctrl+[")
         A("merge_down", "&Merge Down", lambda: self.doc.merge_down(), "Ctrl+Shift+M")
-        A("flip_layer_h", "Flip Layer Horizontally", lambda: self.doc.apply_to_layer(lambda r: flip(r, True), "Flip layer"))
-        A("flip_layer_v", "Flip Layer Vertically", lambda: self.doc.apply_to_layer(lambda r: flip(r, False), "Flip layer"))
+        A("flip_layer_h", "Flip Layer Horizontally", lambda: self._flip_layer(True))
+        A("flip_layer_v", "Flip Layer Vertically", lambda: self._flip_layer(False))
         A("rotate_layer_180", "Rotate Layer 180°",
-          lambda: self.doc.apply_to_layer(lambda r: r.transformed(QTransform().rotate(180)), "Rotate layer"))
+          lambda: self.doc.apply_to_layer(_rotate180, "Rotate layer", inverse=_rotate180))
         # Tools (single-key shortcuts)
         for tid, (label, key) in TOOLS.items():
             A(f"tool_{tid}", label, lambda t=tid: self.tools.set_tool(t), key, needs_doc=False)
@@ -600,7 +602,7 @@ class MainWindow(QMainWindow):
         self.doc.apply_to_layer(lambda r: new_image(r.width(), r.height()), text)
 
     def fill_selection(self):
-        c = self.tools.paint_color()
+        c = QColor(self.tools.paint_color())
         self.doc.apply_to_layer(lambda r: _filled(r, c), "Fill selection")
 
     def paste(self):
@@ -637,7 +639,17 @@ class MainWindow(QMainWindow):
 
     def _rotate(self, deg):
         name = {90: "Rotate 90° CW", -90: "Rotate 90° CCW", 180: "Rotate 180°"}[deg]
-        self.doc.transform_all(lambda img: img.transformed(QTransform().rotate(deg)), name)
+        # Rotating by multiples of 90° only moves pixels around, so it can be undone exactly.
+        self.doc.transform_all(lambda img: img.transformed(QTransform().rotate(deg)), name,
+                               inverse=lambda img: img.transformed(QTransform().rotate(-deg)))
+
+    def _flip_image(self, horizontal: bool):
+        fn = lambda img: flip(img, horizontal)   # flipping twice gives back the original
+        self.doc.transform_all(fn, "Flip horizontally" if horizontal else "Flip vertically", inverse=fn)
+
+    def _flip_layer(self, horizontal: bool):
+        fn = lambda region: flip(region, horizontal)
+        self.doc.apply_to_layer(fn, "Flip layer", inverse=fn)
 
     # ================================================================== filters
     def run_pil_op(self, fn, name: str, params: dict):
@@ -645,6 +657,9 @@ class MainWindow(QMainWindow):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
+            params = dict(params)   # the history re-runs this later with the same settings
+            if "seed" in inspect.signature(fn).parameters and params.get("seed") is None:
+                params["seed"] = random.getrandbits(32)   # random effects must repeat exactly
             self.doc.apply_to_layer(
                 lambda region: imageops.pil_to_qimage(fn(imageops.qimage_to_pil(region), **params)), name)
         except Exception as exc:
@@ -686,3 +701,7 @@ def _filled(region, color):
     p.fillRect(out.rect(), color)
     p.end()
     return out
+
+
+def _rotate180(region):
+    return region.transformed(QTransform().rotate(180))

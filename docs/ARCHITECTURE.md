@@ -63,8 +63,9 @@ magical_pillow/
 ├── __main__.py             also lets you run:  python -m magical_pillow
 ├── app.py                  QApplication setup, app icon (drawn in code), WelcomeWindow
 ├── main_window.py          MainWindow: menus, actions, docks, tabs, file/edit/image ops
-├── document.py             Document, Layer, undo commands, .mpillow save/load
+├── document.py             Document, Layer, undo history (actions + checkpoints), .mpillow save/load
 ├── canvas.py               CanvasView: rendering, zoom/pan, all mouse tools
+├── strokes.py              how brush/eraser/line/rect/ellipse strokes are drawn (shared by canvas + undo)
 ├── tools.py                ToolState + the tool list + pen style tables
 ├── imageops.py             QImage <-> Pillow conversion, filters, effects, flood fill
 ├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog
@@ -120,8 +121,8 @@ them is modified (painted on), at which point that one silently gets its own cop
 The code relies on this everywhere:
 
 - `Layer.clone()` and `Document.snapshot()` are cheap — they only bump reference counts.
-- An edit does `after = QImage(before)` and paints on `after`; `before` keeps the old
-  pixels for undo, for free.
+- An edit does `after = QImage(before)` and paints on `after`, so any snapshot still
+  holding `before` keeps the old pixels (this is how undo checkpoints work, section 4).
 
 ### Signals
 
@@ -138,18 +139,19 @@ The code relies on this everywhere:
 - **`work_rect()`** — the selection if there is one, otherwise the whole image. Every
   "apply something" operation uses this, which is why filters/fill/clear automatically
   respect the selection.
-- **`apply_to_layer(fn, text, index=None, rect=None)`** — the workhorse for pixel edits.
-  It copies `rect` out of the layer, calls `fn(region) -> QImage`, pastes the result back,
-  and pushes an undo step. Filters, effects, text, fill, clear, flip-layer all use it.
-- **`structural(text)`** — a context manager for changes to the layer list or image size:
-
-  ```python
-  with doc.structural("Merge down"):
-      ...mutate doc.layers / doc.width / doc.active freely...
-  ```
-  It snapshots the whole document before and after and pushes one undo step.
-  `add_layer`, `delete_layer`, `duplicate_layer`, `move_layer`, `merge_down`, `flatten`,
-  `transform_all` (rotate/flip/resize/crop/canvas size) are all built on it.
+- **`apply_to_layer(fn, text, index=None, rect=None, inverse=None)`** — the workhorse for
+  pixel edits. It records an undo step that copies `rect` out of the layer, calls
+  `fn(region) -> QImage` and pastes the result back. Filters, effects, text, fill, clear,
+  flip-layer all use it. **`fn` is stored and run again** when undo has to rebuild a
+  state, so it must give the same result every time — capture settings by value, not
+  by reading `self.tools` when it runs (random effects take a `seed`). `inverse`
+  (optional) exactly undoes `fn`, e.g. a flip is its own inverse.
+- **Layer operations** — `add_layer`, `delete_layer`, `duplicate_layer`, `move_layer`,
+  `merge_down`, `flatten` and `transform_all` (rotate/flip/resize/crop/canvas size) each
+  record an `FnAction` with a `do(doc)` function and, when one exists, an exact
+  `undo(doc)` function.
+- **`commit_stroke(...)`** — called by the canvas when a stroke ends; records the stroke's
+  points and style.
 - **`set_layer_props(index, name=…, visible=…, opacity=…)`** — undoable property changes.
 - **`composite(background=None, rect=None)`** — flattens visible layers into one image
   (used for export, copy merged, the color picker and the histogram).
@@ -162,26 +164,74 @@ The code relies on this everywhere:
 
 ## 4. Undo / redo
 
-Every document has a `QUndoStack` (limit: 100 steps). The main window puts all stacks in
-a `QUndoGroup`, so **Edit → Undo** and the **History** tab automatically follow the active
-tab (`undo_group.setActiveStack(...)`).
+### The idea: store actions, not images
 
-There are three command types, all in `document.py`:
+Every document has a `QUndoStack`. The main window puts all stacks in a `QUndoGroup`, so
+**Edit → Undo** and the **History** tab automatically follow the active tab.
 
-| Command | Used for | What it stores |
+Each step on the stack is an **action** that remembers *what was done*, not the pixels it
+produced:
+
+| Action (`document.py`) | Used for | What it stores |
 |---|---|---|
-| `PixelsCommand` | strokes, filters, fill, text, clear… | layer **index** + rect + the before/after pixels *of that rect only* |
-| `SnapshotCommand` | anything structural (add/delete/move layers, rotate, crop…) | two full `DocState` snapshots (cheap thanks to copy-on-write) |
-| `LayerPropsCommand` | rename, visibility, opacity | old/new property values; consecutive opacity changes **merge** into one step (`id()` + `mergeWith()`) |
+| `StrokeAction` | brush, eraser, line, rectangle, ellipse | layer index, the mouse points, the pen/fill style, the clip rectangle |
+| `PixelsAction` | filters, effects, fill, text, clear, flip layer… | layer index, rectangle, the function to run (with its settings baked in) |
+| `FnAction` | add/delete/duplicate/move/merge layers, flatten, rotate, flip, resize, crop | a `do(doc)` function and, if possible, an exact `undo(doc)` |
+| `LayerPropsAction` | rename, visibility, opacity | old/new values; consecutive opacity changes **merge** (`id()` + `mergeWith()`) |
 
-Notes:
+The only images actions keep are ones that can't be recreated: a pasted or imported
+picture (`FnAction` for "Add layer" holds it).
 
-- Qt calls `redo()` immediately when a command is pushed. Our commands are written so that
-  re-applying the "after" state is harmless, so the code applies the edit first and then
-  pushes the command.
-- `PixelsCommand` refers to layers **by index**, not by object, because `SnapshotCommand`
-  replaces layer objects on undo. Since undo always happens in order, the index is
-  always valid at the time the command runs.
+### How undo works
+
+Every action has `apply()` (do it again). Some also have an exact **`revert()`**: flip,
+rotate by 90°/180°, add/duplicate/move layer, layer properties. Those are undone directly.
+
+Everything else (a brush stroke, a blur…) can't be reversed from its description, so the
+document rebuilds the earlier state instead:
+
+```
+ stack:   [0] [1] [2] [3] [4] [5] [6] [7]          ◆ = checkpoint (state *before* that action)
+           ◆           ◆
+ undo to index 6:  restore checkpoint at [3], then apply() [3] [4] [5]
+```
+
+- A **checkpoint** (`Action.checkpoint`, a `DocState`) is a copy of the document taken
+  just before an action. Taking one is free (copy-on-write images). The first action
+  always gets one (that's the original image).
+- More checkpoints are added only when replaying since the last one would take more than
+  `CHECKPOINT_COST` (0.25 s) or `CHECKPOINT_EVERY` (64) steps. Each action measures how long
+  it took (`cost`), so a few slow filters trigger a checkpoint while hundreds of brush
+  strokes don't.
+- Once a layer is changed after a checkpoint, the checkpoint is the only thing still
+  holding the old pixels. `Document._compact()` runs shortly after each edit and
+  **compresses** those with zlib (a 4K drawing layer: 32 MB → about 1 MB). They are
+  decompressed only when a rebuild needs them.
+- Total checkpoint memory is capped by `CHECKPOINT_BUDGET` (256 MB); past that the oldest
+  checkpoints (except the first) are dropped. That only makes undo slower, never wrong.
+  `Document.history_memory()` reports how much the history holds.
+
+### Lazy rebuilding
+
+Undo doesn't rebuild immediately: it only records the target index in `doc._pending`.
+`layers`, `width`, `height`, `active` and `selection` are properties that call
+`_materialize()` the first time something reads them. So clicking 30 steps back in the
+History list rebuilds once, not 30 times. Views are told about the change once, on the
+next event-loop turn (`_queue_notify`).
+
+### Rules for actions
+
+- **Deterministic.** `apply()` must produce exactly the same pixels every time, or later
+  states drift. That's why strokes are drawn by `strokes.py` both live and on replay,
+  why text is turned into a vector outline once when it's placed and the step stores that
+  outline (the font engine and Qt's glyph cache can give slightly different edges on a
+  later call), and why `add_noise` takes a `seed`.
+- **Refer to layers by index.** Rebuilding creates new `Layer` objects, so actions must
+  not hold on to `Layer` objects.
+- **Positions.** `QUndoStack.setIndex()` (used by the History list) only updates `index()`
+  after the whole jump, so each action stores its own position (`Action.pos`).
+- The active layer and the selection aren't undo steps; a rebuild keeps the current ones
+  unless the number of layers or the image size changed.
 - "Unsaved changes" is just `not undo_stack.isClean()`; saving calls `setClean()`.
 
 ---
@@ -244,8 +294,10 @@ This is the most "clever" part of the code, so here it is step by step:
    Redrawing the whole stroke each time (instead of adding little segments) is what makes
    dash patterns continuous and semi-transparent strokes not darken where segments overlap.
    Restoring only the dirty rectangle keeps it fast on big images.
-3. **Release** (`_end_stroke`): push one `PixelsCommand` covering the union of all dirty
-   rectangles (`total_bounds`).
+3. **Release** (`_end_stroke`): `doc.commit_stroke(...)` records a `StrokeAction` with the
+   points and the `StrokeStyle` captured at the press — no pixels. The shape-building and
+   drawing functions live in `strokes.py` so the history can redraw the stroke later with
+   exactly the same result.
 4. **Esc** during a stroke puts `before` back (`cancel_stroke`).
 
 The eraser is the same thing drawn with `CompositionMode_DestinationOut` (paints
@@ -306,7 +358,10 @@ EFFECTS = { "Pixelate":      (pixelate,      [("block",  "Block size", 2, 128, 8
 The Filters menu, the Filters/Effects panels and their parameter spin boxes are all
 generated from these dicts. They're applied via `MainWindow.run_pil_op(fn, name, params)`,
 which wraps the function with the QImage↔Pillow conversion and calls
-`doc.apply_to_layer` (so: undoable, selection-aware, and with a wait cursor).
+`doc.apply_to_layer` (so: undoable, selection-aware, and with a wait cursor). The undo
+history re-runs filters when it rebuilds a state, so a filter must be deterministic: if it
+uses randomness, give it a `seed=None` parameter (like `add_noise`) and `run_pil_op` will
+pick and remember a seed for each application.
 
 `flood_fill` is a numpy scanline fill (contiguous region, per-channel tolerance), used by
 the Fill tool.
@@ -441,8 +496,8 @@ Rules this codebase follows:
    a **bound method** instead (`tools.changed.connect(self._on_tools_changed)`) — PySide
    drops those automatically when the receiver is deleted. If a slot needs to know which
    canvas sent the signal, use `self.sender()` (see `MainWindow._on_canvas_zoom`).
-2. **Undo commands hold a reference to their document** while the document's undo stack
-   holds the commands. `Document.dispose()` breaks this by clearing the stack.
+2. **Undo actions hold a reference to their document** while the document's undo stack
+   holds the actions. `Document.dispose()` breaks this by clearing the stack.
 3. When something holds a document, it must let go on `document_changed` — see how
    `LayersPanel.set_document` / `AnalysisPanel.set_document` disconnect from the old one.
 4. `close_tab` → `canvas.dispose()` + `doc.dispose()` + `deleteLater()`, then
@@ -474,13 +529,14 @@ It now appears in the Filters menu and panel, with a spin box, undo and selectio
 ```python
 A("sharpen_more", "Sharpen &More", lambda: self.run_pil_op(imageops.sharpen, "Sharpen", {}), "Ctrl+Shift+H")
 ```
-then add `"sharpen_more"` to a list in `_build_menus()`. Use `with self.doc.structural("…")`
-if it changes layers or the image size, or `self.doc.apply_to_layer(fn, "…")` for pixels.
+then add `"sharpen_more"` to a list in `_build_menus()`. Use `self.doc.apply_to_layer(fn, "…")`
+for pixels, or `self.doc.transform_all(fn, "…")` for every layer at once. If it changes the
+layer list, add a method to `Document` that pushes an `FnAction` (see `merge_down`).
 
 **A new tool** — add it to `TOOLS` in `tools.py` (button + shortcut appear automatically),
 then handle it in `CanvasView.mousePressEvent` (and Move/Release if it drags). If it draws a
-shape that grows with the mouse, add it to `STROKE_TOOLS` and give `_stroke_shape` /
-`_render_stroke` a case for it — you then get live preview, selection clipping and undo for
+shape that grows with the mouse, add it to `STROKE_TOOLS` and give `strokes.stroke_shape` /
+`strokes.draw_shape` a case for it — you then get live preview, selection clipping and undo for
 free.
 
 **A new left-dock panel** — subclass `_Panel` in `tool_panels.py`, add it to

@@ -5,12 +5,13 @@ import math
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFontMetrics, QImage, QPainter, QPainterPath,
-                           QPalette, QPen, QPixmap)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QImage, QPainter,
+                           QPainterPath, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import QWidget
 
 from .document import Document
 from .imageops import flood_fill
+from .strokes import StrokeStyle, draw_shape, shape_bounds, stroke_shape
 from .tools import ToolState
 
 MIN_ZOOM, MAX_ZOOM = 0.02, 64.0
@@ -33,9 +34,10 @@ class _Stroke:
     layer_index: int
     before: QImage
     working: QImage
+    style: StrokeStyle          # pen etc., fixed for the whole stroke
+    clip: QRect                 # selection (or whole image) when the stroke started
     points: list[QPointF] = field(default_factory=list)
     last_bounds: QRect = field(default_factory=QRect)
-    total_bounds: QRect = field(default_factory=QRect)
     constrain: bool = False
 
 
@@ -225,7 +227,7 @@ class CanvasView(QWidget):
                     p.drawLine(QPointF(src.left(), y), QPointF(src.right() + 1, y))
             if self.tools.tool == "text" and self._hover is not None and self._stroke is None:
                 p.setOpacity(0.6)
-                self._draw_text(p, self._hover)
+                paint_text(p, self._hover, self._text_params())
             p.restore()
 
         p.setPen(QPen(QColor(0, 0, 0, 120), 1))
@@ -265,34 +267,32 @@ class CanvasView(QWidget):
         return QRect(QPoint(math.floor(x0), math.floor(y0)), QPoint(math.ceil(x1) - 1, math.ceil(y1) - 1))
 
     # ------------------------------------------------------------------ text
-    def _text_rect(self, pos: QPointF) -> QRect:
-        fm = QFontMetrics(self.tools.make_font())
-        text = self.tools.text or " "
-        r = fm.boundingRect(QRect(0, 0, 100000, 100000), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, text)
-        return r.translated(pos.toPoint())
+    def _text_params(self) -> dict:
+        """Snapshot of the text settings (so the history can redraw the text exactly)."""
+        t = self.tools
+        return {"text": t.text, "font": QFont(t.make_font()), "color": QColor(t.text_color),
+                "bg": QColor(t.text_bg) if t.text_bg is not None else None, "antialias": t.antialias}
 
-    def _draw_text(self, p: QPainter, pos: QPointF):
-        if not self.tools.text:
-            return
-        r = self._text_rect(pos)
-        if self.tools.text_bg is not None:
-            p.fillRect(r, self.tools.text_bg)
-        p.setFont(self.tools.make_font())
-        p.setPen(self.tools.text_color)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, self.tools.antialias)
-        p.drawText(r, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, self.tools.text)
+    def _text_rect(self, pos: QPointF) -> QRect:
+        return text_rect(pos, self._text_params())
 
     def _commit_text(self, pos: QPointF):
         if not self.tools.text.strip():
             self.message.emit("Type something in the Text panel first, then click on the canvas.")
             return
-        rect = self._text_rect(pos).intersected(self.doc.work_rect())
+        params = self._text_params()
+        pos = QPointF(pos)
+        rect = text_rect(pos, params).intersected(self.doc.work_rect())
+        # Turn the text into outlines once, now, and keep them: asking the font engine
+        # again later can give very slightly different glyph shapes.
+        path = text_path(pos, params)
+        bg = text_rect(pos, params) if params["bg"] is not None else None
 
         def fn(region: QImage) -> QImage:
             out = QImage(region)
             p = QPainter(out)
             p.translate(-rect.topLeft())
-            self._draw_text(p, pos)
+            fill_text(p, path, bg, params)
             p.end()
             return out
         self.doc.apply_to_layer(fn, "Text", rect=rect)
@@ -305,86 +305,34 @@ class CanvasView(QWidget):
         before = layer.image
         working = before.copy()
         layer.image = working
-        self._stroke = _Stroke(self.tools.tool, self.doc.active, before, working, [pt], constrain=constrain)
+        tool = self.tools.tool
+        self._stroke = _Stroke(tool, self.doc.active, before, working,
+                               StrokeStyle.from_tools(self.tools, tool == "eraser"), self.doc.work_rect(),
+                               [pt], constrain=constrain)
         self._render_stroke()
-
-    def _stroke_shape(self, s: _Stroke):
-        """Return (kind, geometry) for the current stroke."""
-        pts = s.points
-        if s.tool in ("brush", "eraser"):
-            if len(pts) == 1:
-                return "point", pts[0]
-            path = QPainterPath(pts[0])
-            for i in range(1, len(pts)):
-                mid = (pts[i - 1] + pts[i]) / 2
-                path.quadTo(pts[i - 1], mid)
-            path.lineTo(pts[-1])
-            return "path", path
-        a, b = pts[0], pts[-1]
-        if s.tool == "line":
-            if s.constrain:
-                dx, dy = b.x() - a.x(), b.y() - a.y()
-                ang = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
-                length = math.hypot(dx, dy)
-                b = a + QPointF(math.cos(ang) * length, math.sin(ang) * length)
-            return "line", (a, b)
-        if s.constrain:
-            side = max(abs(b.x() - a.x()), abs(b.y() - a.y()))
-            b = QPointF(a.x() + math.copysign(side, b.x() - a.x() or 1),
-                        a.y() + math.copysign(side, b.y() - a.y() or 1))
-        return s.tool, QRectF(a, b).normalized()
 
     def _render_stroke(self):
         s = self._stroke
-        kind, geom = self._stroke_shape(s)
-        if kind == "point":
-            shape_bounds = QRectF(geom, geom)
-        elif kind == "path":
-            shape_bounds = geom.controlPointRect()
-        elif kind == "line":
-            shape_bounds = QRectF(geom[0], geom[1]).normalized()
-        else:
-            shape_bounds = geom
-        pad = self.tools.width * max(1.0, self.tools.miter_limit) + 3
-        bounds = shape_bounds.adjusted(-pad, -pad, pad, pad).toAlignedRect().intersected(self.doc.rect)
+        kind, geom = stroke_shape(s.tool, s.points, s.constrain)
+        bounds = shape_bounds(kind, geom, s.style).intersected(self.doc.rect)
         dirty = bounds.united(s.last_bounds) if not s.last_bounds.isNull() else bounds
         dirty = dirty.intersected(self.doc.rect)
 
         p = QPainter(s.working)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.drawImage(dirty.topLeft(), s.before, dirty)
-        clip = dirty.intersected(self.doc.work_rect())
+        p.drawImage(dirty.topLeft(), s.before, dirty)   # undo the previous preview of the shape
+        clip = dirty.intersected(s.clip)
         if not clip.isEmpty():
             p.setClipRect(clip)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, self.tools.antialias)
-            eraser = s.tool == "eraser"
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut if eraser
-                                 else QPainter.CompositionMode.CompositionMode_SourceOver)
-            p.setPen(self.tools.make_pen(eraser))
-            if kind == "point":
-                p.drawPoint(geom)
-            elif kind == "path":
-                p.drawPath(geom)
-            elif kind == "line":
-                p.drawLine(*geom)
-            else:
-                if self.tools.fill_shapes:
-                    p.setBrush(self.tools.fill_color)
-                if kind == "rect":
-                    p.drawRect(geom)
-                else:
-                    p.drawEllipse(geom)
+            draw_shape(p, kind, geom, s.style, s.tool == "eraser")
         p.end()
 
         s.last_bounds = bounds
-        s.total_bounds = s.total_bounds.united(dirty) if not s.total_bounds.isNull() else dirty
         self.doc.changed.emit(dirty)
 
     def _end_stroke(self):
         s, self._stroke = self._stroke, None
-        names = {"brush": "Brush stroke", "eraser": "Erase", "line": "Line", "rect": "Rectangle", "ellipse": "Ellipse"}
-        self.doc.commit_pixels(s.layer_index, s.total_bounds, s.before, s.working, names[s.tool])
-        self.doc.layers_changed.emit()
+        self.doc.commit_stroke(s.layer_index, s.tool, s.points, s.constrain, s.style, s.clip, s.before)
 
     def cancel_stroke(self):
         if self._stroke is not None:
@@ -541,8 +489,9 @@ class CanvasView(QWidget):
         rect = self.doc.work_rect()
         if ip is None or not rect.contains(ip):
             return
-        color = self.tools.paint_color()
+        color = QColor(self.tools.paint_color())
         tol = self.tools.tolerance
+        rect, ip = QRect(rect), QPoint(ip)
         self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
         try:
             self.doc.apply_to_layer(
@@ -550,3 +499,42 @@ class CanvasView(QWidget):
                 "Fill", rect=rect)
         finally:
             self._update_cursor()
+
+
+def text_rect(pos: QPointF, params: dict) -> QRect:
+    fm = QFontMetrics(params["font"])
+    r = fm.boundingRect(QRect(0, 0, 100000, 100000), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                        params["text"] or " ")
+    return r.translated(pos.toPoint())
+
+
+def text_path(pos: QPointF, params: dict) -> QPainterPath:
+    """The text as vector outlines, laid out like QPainter.drawText(rect, AlignLeft | AlignTop)."""
+    font = params["font"]
+    fm = QFontMetricsF(font)
+    r = text_rect(pos, params)
+    path = QPainterPath()
+    y = r.top() + fm.ascent()
+    for line in params["text"].split("\n"):
+        path.addText(QPointF(r.left(), y), font, line)
+        y += fm.lineSpacing()
+    return path
+
+
+def paint_text(p: QPainter, pos: QPointF, params: dict):
+    """Draw text (used for the preview under the mouse)."""
+    if params["text"]:
+        fill_text(p, text_path(pos, params), text_rect(pos, params) if params["bg"] is not None else None, params)
+
+
+def fill_text(p: QPainter, path: QPainterPath, bg: QRect | None, params: dict):
+    """Draw text by filling its outline.
+
+    Not QPainter.drawText(): that goes through Qt's glyph cache, whose antialiased edges
+    can differ slightly depending on what was drawn before, and the undo history needs
+    to redraw text with exactly the same pixels.
+    """
+    if bg is not None:
+        p.fillRect(bg, params["bg"])
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, params["antialias"])
+    p.fillPath(path, params["color"])

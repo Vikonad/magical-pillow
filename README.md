@@ -25,7 +25,9 @@ Requires Python 3.10+.
   **color adjustment** with live preview — all restricted to the selection if there is one
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer
-- **Undo/redo** with a History panel, **histogram & image stats**, color palette
+- **Unlimited undo/redo** with a History panel. The history remembers what you did (stroke
+  points, filter settings…) instead of copies of the image, so it uses very little memory
+- **Histogram & image stats**, color palette
 - Save as `.mpillow` (zip of PNG layers); export to PNG, JPEG, WebP, BMP, TIFF
 
 Not implemented yet: Animations, AI tools.

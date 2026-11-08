@@ -1,18 +1,37 @@
-"""Document model: layers, selection and undo history."""
+"""Document model: layers, selection and undo history.
+
+The undo history stores *actions*, not images: each step remembers what was done (the
+points of a brush stroke, which filter with which settings, "add a layer", …) and can do
+it again. Undoing restores the nearest *checkpoint* before the target step and replays
+the actions after it. Some actions are also exactly reversible (flip, move layer, layer
+opacity, …) and are undone directly without replaying anything.
+
+Checkpoints are copies of the document taken before a step. Taking one is free (QImage
+is copy-on-write); once a layer is changed afterwards, the checkpoint's old copy of it is
+compressed in the background. One checkpoint is kept before the first step; more are
+added only when replaying since the last one would take longer than CHECKPOINT_COST
+seconds, and their total size is capped by CHECKPOINT_BUDGET.
+See docs/ARCHITECTURE.md, "Undo / redo".
+"""
 from __future__ import annotations
 
 import json
+import time
 import zipfile
-from dataclasses import dataclass, replace
+import zlib
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QUndoCommand, QUndoStack
 
 from .imageops import WORK_FORMAT
+from .strokes import STROKE_NAMES, StrokeStyle, draw_shape, shape_bounds, stroke_shape
 
 PROJECT_EXT = ".mpillow"
-UNDO_LIMIT = 100
+CHECKPOINT_COST = 0.25                     # max seconds of replay before a new checkpoint is taken
+CHECKPOINT_EVERY = 64                      # ... or after this many steps
+CHECKPOINT_BUDGET = 256 * 1024 * 1024      # bytes of pixel data checkpoints may hold
 
 
 def new_image(w: int, h: int, color: QColor | None = None) -> QImage:
@@ -40,6 +59,35 @@ class DocState:
     layers: list[Layer]
     active: int
     selection: QRect | None
+    # Layers whose image was compressed to save memory: index -> packed pixels (see _pack)
+    packed: dict[int, tuple] = field(default_factory=dict)
+
+
+def _pack(img: QImage) -> tuple:
+    data = zlib.compress(bytes(img.constBits()), 1)
+    return data, img.width(), img.height(), img.bytesPerLine(), img.format()
+
+
+def _unpack(packed: tuple) -> QImage:
+    data, w, h, bpl, fmt = packed
+    raw = zlib.decompress(data)
+    return QImage(raw, w, h, bpl, fmt).copy()   # copy: QImage must not keep pointing at `raw`
+
+
+def _lazy(name: str):
+    """A document field that first finishes any pending undo/redo (see Document._materialize)."""
+    attr = "_" + name
+
+    def get(self):
+        if self._pending is not None:
+            self._materialize()
+        return getattr(self, attr)
+
+    def set_(self, value):
+        if self._pending is not None:
+            self._materialize()
+        setattr(self, attr, value)
+    return property(get, set_)
 
 
 class Document(QObject):
@@ -49,19 +97,32 @@ class Document(QObject):
     selection_changed = Signal()
     meta_changed = Signal()        # name, path, clean state
 
+    layers = _lazy("layers")
+    width = _lazy("width")
+    height = _lazy("height")
+    active = _lazy("active")
+    selection = _lazy("selection")
+
     def __init__(self, name: str, width: int, height: int, background: QColor | None = QColor("white")):
         super().__init__()
+        # Undo/redo is lazy: undoing only records the target step in `_pending`; the state is
+        # rebuilt the first time something reads the document. Jumping back 20 steps in the
+        # History list therefore replays once, not 20 times.
+        self._pending: int | None = None
+        self._keep: tuple | None = None   # active layer / selection to keep across a rebuild
+        self._notify_queued = False
+        self._compact_queued = False
         self.name = name
         self.path: Path | None = None
-        self.width = width
-        self.height = height
-        self.layers: list[Layer] = [Layer("canvas", new_image(width, height, background))]
-        self.active = 0
-        self.selection: QRect | None = None
+        self._width = width
+        self._height = height
+        self._layers: list[Layer] = [Layer("canvas", new_image(width, height, background))]
+        self._active = 0
+        self._selection: QRect | None = None
+        self._shown = ((width, height), None)   # size/selection the views last heard about
         # Optional live-preview replacement for one layer: (index, image)
         self.preview: tuple[int, QImage] | None = None
-        self.undo_stack = QUndoStack(self)
-        self.undo_stack.setUndoLimit(UNDO_LIMIT)
+        self.undo_stack = QUndoStack(self)    # no step limit: steps hold no images
         self.undo_stack.cleanChanged.connect(self._clean_changed)
 
     def _clean_changed(self, _clean: bool):
@@ -73,10 +134,11 @@ class Document(QObject):
         Undo commands reference this document and the stack (owned by Qt) holds the
         commands — a cycle Python's GC can't see, so it has to be broken explicitly.
         """
+        self._pending = None
         self.undo_stack.clear()
-        self.layers = []
+        self._layers = []
         self.preview = None
-        self.selection = None
+        self._selection = None
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -139,63 +201,173 @@ class Document(QObject):
                         self.active, QRect(self.selection) if self.selection else None)
 
     def restore(self, st: DocState):
-        size_changed = (st.width, st.height) != (self.width, self.height)
-        self.width, self.height = st.width, st.height
-        self.layers = [l.clone() for l in st.layers]
-        self.active = min(st.active, len(self.layers) - 1)
-        self.selection = QRect(st.selection) if st.selection else None
+        """Set the document to `st` (no signals; callers notify)."""
+        self._width, self._height = st.width, st.height
+        self._layers = [l.clone() for l in st.layers]
+        for i, packed in st.packed.items():
+            self._layers[i].image = _unpack(packed)
+        self._active = min(st.active, len(self._layers) - 1)
+        self._selection = QRect(st.selection) if st.selection else None
         self.preview = None
-        if size_changed:
-            self.size_changed.emit()
-        self.layers_changed.emit()
-        self.selection_changed.emit()
-        self.changed.emit(QRect())
 
-    def structural(self, text: str):
-        """Context manager: record the whole document before/after as one undo step."""
-        return _StructuralEdit(self, text)
+    # ------------------------------------------------------------------ history engine
+    def _push(self, action: "Action"):
+        self.undo_stack.push(action)
+
+    def _prepare_push(self, action: "Action"):
+        """Called just before a new action runs: decide whether it gets a checkpoint."""
+        stack = self.undo_stack
+        n = stack.index()            # the action will be stored at this index
+        cost, steps = 0.0, 0
+        for k in range(n - 1, -1, -1):
+            c = stack.command(k)
+            cost += c.cost
+            steps += 1
+            if c.checkpoint is not None:
+                break
+        if n == 0 or cost > CHECKPOINT_COST or steps >= CHECKPOINT_EVERY:
+            action.checkpoint = action.state_before()
+            self._trim_checkpoints(action)
+
+    def _checkpoint_bytes(self, holders: list["Action"]) -> int:
+        seen = {l.image.cacheKey() for l in self._layers}   # shared with the document: free
+        total = 0
+        for c in holders:
+            imgs = []
+            if c.checkpoint is not None:
+                imgs = [l.image for l in c.checkpoint.layers if not l.image.isNull()]
+                total += sum(len(p[0]) for p in c.checkpoint.packed.values())
+            for img in imgs + c.images():
+                key = img.cacheKey()
+                if key not in seen:
+                    seen.add(key)
+                    total += img.sizeInBytes()
+        return total
+
+    def _trim_checkpoints(self, newest: "Action"):
+        """Keep checkpoint memory under CHECKPOINT_BUDGET by dropping the oldest ones
+        (never the first or the newest). Dropping one makes undo slower, never wrong."""
+        stack = self.undo_stack
+        holders = [c for c in (stack.command(k) for k in range(stack.index())) if c.checkpoint is not None]
+        holders.append(newest)
+        while len(holders) > 2 and self._checkpoint_bytes(holders) > CHECKPOINT_BUDGET:
+            holders.pop(1).checkpoint = None
+
+    def _queue_compact(self):
+        if not self._compact_queued:
+            self._compact_queued = True
+            QTimer.singleShot(400, self, self._compact)
+
+    def _compact(self):
+        """Compress checkpoint layers that no longer share pixels with the document."""
+        self._compact_queued = False
+        if self._pending is not None or not self._layers:
+            return
+        current = {l.image.cacheKey() for l in self._layers}
+        done: dict[int, tuple] = {}
+        stack = self.undo_stack
+        for k in range(stack.count()):
+            cp = stack.command(k).checkpoint
+            if cp is None:
+                continue
+            for i, layer in enumerate(cp.layers):
+                img = layer.image
+                if img.isNull() or img.cacheKey() in current:
+                    continue
+                key = img.cacheKey()
+                if key not in done:
+                    done[key] = _pack(img)
+                cp.packed[i] = done[key]
+                layer.image = QImage()
+
+    def history_memory(self) -> int:
+        """Bytes of pixel data held only by the undo history (checkpoints + pasted images)."""
+        stack = self.undo_stack
+        return self._checkpoint_bytes([stack.command(k) for k in range(stack.count())])
+
+    def _go_lazy(self, target: int):
+        """Undo/redo to stack index `target` without doing the work yet."""
+        if self._pending is None:
+            sel = QRect(self._selection) if self._selection else None
+            self._keep = (self._active, sel, len(self._layers), (self._width, self._height))
+        self._pending = target
+        self._queue_notify()
+
+    def _materialize(self):
+        """Rebuild the state at index `_pending`: restore a checkpoint, replay the actions after it."""
+        target, self._pending = self._pending, None
+        stack = self.undo_stack
+        k = min(target, stack.count() - 1)
+        while k > 0 and stack.command(k).checkpoint is None:
+            k -= 1
+        self.restore(stack.command(k).checkpoint)
+        for j in range(k, target):
+            stack.command(j).apply()
+        # Keep the user's active layer and selection unless the layers / size changed.
+        active, sel, n_layers, size = self._keep
+        self._keep = None
+        if len(self._layers) == n_layers:
+            self._active = active
+        if (self._width, self._height) == size:
+            self._selection = sel
+
+    def _queue_notify(self):
+        if not self._notify_queued:
+            self._notify_queued = True
+            QTimer.singleShot(0, self, self._notify)
+
+    def _notify(self, rect: QRect | None = None):
+        """Tell the views the document changed (after an action, undo or redo)."""
+        self._notify_queued = False
+        if not self._layers and self._pending is None:
+            return   # disposed
+        self.preview = None
+        size, sel = (self.width, self.height), self.selection
+        if size != self._shown[0]:
+            self.size_changed.emit()
+        if sel != self._shown[1]:
+            self.selection_changed.emit()
+        self._shown = (size, QRect(sel) if sel else None)
+        self.layers_changed.emit()
+        self.changed.emit(rect if rect is not None else QRect())
 
     # ------------------------------------------------------------------ pixel edits
-    def commit_pixels(self, index: int, rect: QRect, before: QImage, after_full: QImage, text: str):
-        """Push an undo step for a pixel edit already applied to layer `index`.
-
-        `before` is the full layer image before the edit, `after_full` the full one after.
-        Only `rect` is stored.
-        """
-        rect = rect.intersected(self.rect)
-        if rect.isEmpty():
+    def commit_stroke(self, index: int, tool: str, points: list[QPointF], constrain: bool, style: StrokeStyle,
+                      clip: QRect, before: QImage):
+        """Record a stroke the canvas has already drawn on layer `index` (on top of `before`)."""
+        action = StrokeAction(self, index, tool, points, constrain, style, clip, before)
+        if action.rect.isEmpty():          # nothing was painted
+            self.layers[index].image = before
+            self.changed.emit(QRect())
             return
-        self.undo_stack.push(PixelsCommand(self, index, rect, before.copy(rect), after_full.copy(rect), text))
+        self._push(action)
 
-    def apply_to_layer(self, fn, text: str, index: int | None = None, rect: QRect | None = None):
-        """Run fn(QImage)->QImage on a region of a layer and record it as one undo step."""
+    def apply_to_layer(self, fn, text: str, index: int | None = None, rect: QRect | None = None, inverse=None):
+        """Run fn(QImage)->QImage on a region of a layer and record it as one undo step.
+
+        `fn` must always give the same result for the same input: it is run again when
+        the history replays. `inverse`, if given, is a function that exactly undoes `fn`.
+        """
         index = self.active if index is None else index
         rect = (rect or self.work_rect()).intersected(self.rect)
         if rect.isEmpty():
             return
-        layer = self.layers[index]
-        before = layer.image
-        region = before.copy(rect)
-        processed = fn(region)
-        after = QImage(before)
-        p = QPainter(after)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.drawImage(rect.topLeft(), processed)
-        p.end()
-        layer.image = after
-        self.preview = None
-        self.commit_pixels(index, rect, before, after, text)
-        self.changed.emit(rect)
-        self.layers_changed.emit()
+        self._push(PixelsAction(self, index, rect, fn, text, inverse))
 
     # ------------------------------------------------------------------ layer operations
     def add_layer(self, name: str | None = None, image: QImage | None = None, at: int | None = None):
-        with self.structural("Add layer"):
-            name = name or self._unique_layer_name()
-            img = image if image is not None else new_image(self.width, self.height)
-            at = self.active + 1 if at is None else at
-            self.layers.insert(at, Layer(name, img))
-            self.active = at
+        name = name or self._unique_layer_name()
+        at = self.active + 1 if at is None else at
+        prev, w, h = self.active, self.width, self.height
+
+        def do(d):
+            d.layers.insert(at, Layer(name, image if image is not None else new_image(w, h)))
+            d.active = at
+
+        def undo(d):
+            del d.layers[at]
+            d.active = prev
+        self._push(FnAction(self, "Add layer", do, undo, [image] if image is not None else []))
 
     def _unique_layer_name(self) -> str:
         names = {l.name for l in self.layers}
@@ -208,62 +380,91 @@ class Document(QObject):
         if len(self.layers) <= 1:
             return
         index = self.active if index is None else index
-        with self.structural("Delete layer"):
-            del self.layers[index]
-            self.active = min(index, len(self.layers) - 1)
+
+        def do(d):
+            del d.layers[index]
+            d.active = min(index, len(d.layers) - 1)
+        self._push(FnAction(self, "Delete layer", do))   # undone by replaying
 
     def duplicate_layer(self):
-        with self.structural("Duplicate layer"):
-            src = self.active_layer
-            dup = Layer(f"{src.name} copy", src.image.copy(), src.visible, src.opacity)
-            self.layers.insert(self.active + 1, dup)
-            self.active += 1
+        idx = self.active
+
+        def do(d):
+            src = d.layers[idx]
+            d.layers.insert(idx + 1, Layer(f"{src.name} copy", QImage(src.image), src.visible, src.opacity))
+            d.active = idx + 1
+
+        def undo(d):
+            del d.layers[idx + 1]
+            d.active = idx
+        self._push(FnAction(self, "Duplicate layer", do, undo))
 
     def move_layer(self, delta: int):
-        new = self.active + delta
+        old = self.active
+        new = old + delta
         if not 0 <= new < len(self.layers):
             return
-        with self.structural("Move layer"):
-            self.layers.insert(new, self.layers.pop(self.active))
-            self.active = new
+
+        def do(d):
+            d.layers.insert(new, d.layers.pop(old))
+            d.active = new
+
+        def undo(d):
+            d.layers.insert(old, d.layers.pop(new))
+            d.active = old
+        self._push(FnAction(self, "Move layer", do, undo))
 
     def merge_down(self):
-        if self.active == 0:
+        idx = self.active
+        if idx == 0:
             return
-        with self.structural("Merge down"):
-            top = self.layers.pop(self.active)
-            below = self.layers[self.active - 1]
+
+        def do(d):
+            top = d.layers.pop(idx)
+            below = d.layers[idx - 1]
             img = QImage(below.image)
             p = QPainter(img)
             p.setOpacity(top.opacity if top.visible else 0)
             p.drawImage(0, 0, top.image)
             p.end()
             below.image = img
-            self.active -= 1
+            d.active = idx - 1
+        self._push(FnAction(self, "Merge down", do))
 
     def flatten(self):
         if len(self.layers) == 1:
             return
-        with self.structural("Flatten image"):
-            self.layers = [Layer("canvas", self.composite())]
-            self.active = 0
+
+        def do(d):
+            d.layers = [Layer("canvas", d.composite())]
+            d.active = 0
+        self._push(FnAction(self, "Flatten image", do))
 
     def set_layer_props(self, index: int, **props):
         layer = self.layers[index]
         changes = {k: v for k, v in props.items() if getattr(layer, k) != v}
         if changes:
-            self.undo_stack.push(LayerPropsCommand(self, index, changes))
+            self._push(LayerPropsAction(self, index, changes))
 
     # ------------------------------------------------------------------ whole-image transforms
-    def transform_all(self, fn, text: str, new_size: tuple[int, int] | None = None):
-        with self.structural(text):
-            for layer in self.layers:
+    def transform_all(self, fn, text: str, new_size: tuple[int, int] | None = None, inverse=None):
+        """Apply fn(QImage)->QImage to every layer. `inverse`, if given, exactly undoes `fn`."""
+        old_size, old_sel = (self.width, self.height), self.selection
+
+        def do(d):
+            for layer in d.layers:
                 layer.image = fn(layer.image).convertToFormat(WORK_FORMAT)
-            if new_size:
-                self.width, self.height = new_size
-            else:
-                self.width, self.height = self.layers[0].image.width(), self.layers[0].image.height()
-            self.selection = None
+            d.width, d.height = new_size or (d.layers[0].image.width(), d.layers[0].image.height())
+            d.selection = None
+
+        undo = None
+        if inverse is not None:
+            def undo(d):
+                for layer in d.layers:
+                    layer.image = inverse(layer.image).convertToFormat(WORK_FORMAT)
+                d.width, d.height = old_size
+                d.selection = QRect(old_sel) if old_sel else None
+        self._push(FnAction(self, text, do, undo))
 
     def resize_canvas(self, w: int, h: int, anchor_x: float = 0.5, anchor_y: float = 0.5):
         dx = round((w - self.width) * anchor_x)
@@ -278,7 +479,7 @@ class Document(QObject):
         self.transform_all(fn, "Canvas size", (w, h))
 
     def crop(self, rect: QRect):
-        rect = rect.intersected(self.rect)
+        rect = QRect(rect).intersected(self.rect)
         if rect.isEmpty():
             return
         self.transform_all(lambda img: img.copy(rect), "Crop", (rect.width(), rect.height()))
@@ -341,67 +542,165 @@ def _png_bytes(img: QImage) -> bytes:
     return bytes(ba.data())
 
 
-# ---------------------------------------------------------------------- undo commands
-class _StructuralEdit:
+
+# ---------------------------------------------------------------------- undo actions
+class Action(QUndoCommand):
+    """One undo step. Stores what was done, not the resulting pixels.
+
+    Subclasses implement `apply()` (do it again, always with the same result) and may
+    implement `revert()` (exactly undo it). Without `revert()`, undo rebuilds the
+    previous state from a checkpoint by replaying (see Document._materialize).
+    """
+
     def __init__(self, doc: Document, text: str):
-        self.doc, self.text = doc, text
+        super().__init__(text)
+        self.doc = doc
+        self.checkpoint: DocState | None = None   # state *before* this action, if kept
+        self.cost = 0.0                           # seconds apply() takes (to place checkpoints)
+        self.pos = -1                             # index in the undo stack
+        self._pushed = False
 
-    def __enter__(self):
-        self.before = self.doc.snapshot()
-        return self
+    # -- to implement
+    def apply(self):
+        raise NotImplementedError
 
-    def __exit__(self, exc_type, exc, tb):
-        if exc_type is not None:
-            self.doc.restore(self.before)
-            return False
-        self.doc.undo_stack.push(SnapshotCommand(self.doc, self.before, self.doc.snapshot(), self.text))
+    def revert(self) -> bool:
         return False
 
+    def first_apply(self):
+        """Run the first time (on push). Default: apply()."""
+        self.apply()
 
-class SnapshotCommand(QUndoCommand):
-    def __init__(self, doc, before: DocState, after: DocState, text: str):
-        super().__init__(text)
-        self.doc, self.before, self.after = doc, before, after
+    def state_before(self) -> DocState:
+        return self.doc.snapshot()
 
+    def images(self) -> list[QImage]:
+        """Images this action has to keep (e.g. a pasted picture)."""
+        return []
+
+    def changed_rect(self) -> QRect:
+        return QRect()
+
+    # -- QUndoCommand
     def redo(self):
-        self.doc.restore(self.after)
+        doc = self.doc
+        if not self._pushed:                     # QUndoStack.push() calls redo() once
+            self._pushed = True
+            # Note: QUndoStack.setIndex() only updates index() after a whole jump, so actions
+            # remember their own position instead of asking the stack during undo/redo.
+            self.pos = doc.undo_stack.index()
+            doc._prepare_push(self)
+            t = time.perf_counter()
+            self.first_apply()
+            self.cost = max(self.cost, time.perf_counter() - t)
+            doc._notify(self.changed_rect())
+            doc._queue_compact()
+        elif doc._pending is not None:           # still rebuilding lazily: just move the target
+            doc._go_lazy(self.pos + 1)
+        else:
+            self.apply()
+            doc._queue_notify()
 
     def undo(self):
-        self.doc.restore(self.before)
+        doc = self.doc
+        if doc._pending is None and self.revert():
+            doc._queue_notify()
+        else:
+            doc._go_lazy(self.pos)
 
 
-class PixelsCommand(QUndoCommand):
-    def __init__(self, doc, index: int, rect: QRect, before: QImage, after: QImage, text: str):
-        super().__init__(text)
-        self.doc, self.index, self.rect = doc, index, QRect(rect)
-        self.before, self.after = before, after
+class PixelsAction(Action):
+    """fn(region) -> region on a rectangle of one layer (filters, fill, text, clear, …)."""
 
-    def _put(self, region: QImage):
+    def __init__(self, doc, index: int, rect: QRect, fn, text: str, inverse=None):
+        super().__init__(doc, text)
+        self.index, self.rect, self.fn, self.inverse = index, QRect(rect), fn, inverse
+
+    def _run(self, fn):
         layer = self.doc.layers[self.index]
+        processed = fn(layer.image.copy(self.rect))
         img = QImage(layer.image)
         p = QPainter(img)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.drawImage(self.rect.topLeft(), region)
+        p.drawImage(self.rect.topLeft(), processed)
         p.end()
         layer.image = img
-        self.doc.preview = None
-        self.doc.changed.emit(QRect(self.rect))
-        self.doc.layers_changed.emit()
 
-    def redo(self):
-        self._put(self.after)
+    def apply(self):
+        self._run(self.fn)
 
-    def undo(self):
-        self._put(self.before)
+    def revert(self) -> bool:
+        if self.inverse is None:
+            return False
+        self._run(self.inverse)
+        return True
+
+    def changed_rect(self):
+        return QRect(self.rect)
 
 
-class LayerPropsCommand(QUndoCommand):
+class StrokeAction(Action):
+    """A brush / eraser / line / shape stroke: stores its points and style."""
+
+    def __init__(self, doc, index, tool, points, constrain, style: StrokeStyle, clip: QRect, before: QImage):
+        super().__init__(doc, STROKE_NAMES[tool])
+        self.index, self.tool, self.constrain, self.style = index, tool, constrain, style
+        self.points = [QPointF(p) for p in points]
+        kind, geom = stroke_shape(tool, self.points, constrain)
+        self.rect = shape_bounds(kind, geom, style).intersected(doc.rect).intersected(clip)
+        self._before = before     # only needed until the checkpoint decision on push
+        # Replaying is much faster than the live stroke was; estimate it.
+        self.cost = 0.0005 + 2e-9 * self.rect.width() * self.rect.height()
+
+    def state_before(self):
+        st = self.doc.snapshot()
+        st.layers[self.index].image = QImage(self._before)
+        return st
+
+    def first_apply(self):
+        self._before = None       # the canvas already drew it
+
+    def apply(self):
+        layer = self.doc.layers[self.index]
+        img = QImage(layer.image)
+        p = QPainter(img)
+        p.setClipRect(self.rect)
+        kind, geom = stroke_shape(self.tool, self.points, self.constrain)
+        draw_shape(p, kind, geom, self.style, self.tool == "eraser")
+        p.end()
+        layer.image = img
+
+    def changed_rect(self):
+        return QRect(self.rect)
+
+
+class FnAction(Action):
+    """A structural edit given as do(doc) and optional exact undo(doc) functions."""
+
+    def __init__(self, doc, text: str, do, undo=None, keep_images: list[QImage] | None = None):
+        super().__init__(doc, text)
+        self._do, self._undo, self._images = do, undo, keep_images or []
+
+    def apply(self):
+        self._do(self.doc)
+
+    def revert(self) -> bool:
+        if self._undo is None:
+            return False
+        self._undo(self.doc)
+        return True
+
+    def images(self):
+        return self._images
+
+
+class LayerPropsAction(Action):
     MERGE_ID = 4242
 
     def __init__(self, doc, index: int, changes: dict):
         names = {"visible": "Toggle visibility", "opacity": "Layer opacity", "name": "Rename layer"}
-        super().__init__(names.get(next(iter(changes)), "Layer properties"))
-        self.doc, self.index = doc, index
+        super().__init__(doc, names.get(next(iter(changes)), "Layer properties"))
+        self.index = index
         layer = doc.layers[index]
         self.old = {k: getattr(layer, k) for k in changes}
         self.new = dict(changes)
@@ -419,14 +718,13 @@ class LayerPropsCommand(QUndoCommand):
         layer = self.doc.layers[self.index]
         for k, v in values.items():
             setattr(layer, k, v)
-        self.doc.layers_changed.emit()
-        self.doc.changed.emit(QRect())
 
-    def redo(self):
+    def apply(self):
         self._set(self.new)
 
-    def undo(self):
+    def revert(self) -> bool:
         self._set(self.old)
+        return True
 
 
 def clamp_point(p: QPoint, rect: QRect) -> QPoint:

@@ -119,10 +119,12 @@ def pixelate(pim, block=8):
     return small.resize((w, h), Image.Resampling.NEAREST).convert("RGBA")
 
 
-def add_noise(pim, amount=25):
+def add_noise(pim, amount=25, seed=None):
+    # `seed` makes the noise repeatable: the undo history re-runs effects and must get the
+    # same pixels again (MainWindow.run_pil_op picks a seed for every application).
     def fn(im):
         arr = np.asarray(im, dtype=np.int16)
-        noise = np.random.randint(-amount, amount + 1, arr.shape[:2] + (1,), dtype=np.int16)
+        noise = np.random.default_rng(seed).integers(-amount, amount + 1, arr.shape[:2] + (1,), dtype=np.int16)
         return Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8), "RGB")
     return _rgb_only(fn)(pim)
 
