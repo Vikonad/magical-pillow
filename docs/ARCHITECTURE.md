@@ -78,11 +78,11 @@ magical_pillow/
 ├── widgets.py              ColorButton, ParamForm (auto-built spin boxes)
 └── panels/
     ├── tool_panels.py      left dock panels: Drawing, Filters, Effects, Colors,
-    │                       Transformations, Analysis (cursor info), Utility, placeholders
+    │                       Transformations, Utility, placeholders
     ├── text_panel.py       bottom "Text" panel
     ├── layers_panel.py     right "Layers" tab
     ├── branches_panel.py   right "Branches" tab
-    └── info_panels.py      right "Analysis" tab (histogram and stats)
+    └── info_panels.py      right "Analysis" tab (histogram, stats, pixel under the mouse)
 ```
 
 Dependency direction (arrows = "imports"):
@@ -328,7 +328,7 @@ transparency instead of color).
 
 ### Signals the canvas emits
 
-`zoom_changed`, `cursor_info(point, color)` (feeds the status bar and Analysis panel),
+`zoom_changed`, `cursor_info(point, color)` (feeds the status bar and the Analysis tab),
 `color_picked` and `message(str)` (status bar text).
 
 ---
@@ -495,7 +495,6 @@ close them. **Everything starts closed** (including the Text dock).
 | `FiltersPanel` / `EffectsPanel` | generated from `imageops.FILTERS` / `EFFECTS` (`_OpListPanel`) |
 | `ColorsPanel` | sliders → debounced (80 ms) live preview via `doc.set_preview`; Apply commits; hiding the panel cancels the preview |
 | `TransformPanel`, `UtilityPanel` | just buttons wired to existing `QAction`s (`_action_button`), one per row so they fit the dock width |
-| `CursorInfoPanel` | pixel position/color under the mouse, image & selection size |
 | `PlaceholderPanel` | Animations and AI (not implemented yet) |
 
 `_Panel` is the shared base: a scroll area with the big bold title.
@@ -517,7 +516,8 @@ clears it) and the text itself; all stored in `ToolState`.
   thumbnail is redrawn (400 ms after editing pauses), straight at thumbnail size.
 - History — a stock `QUndoView` attached to the undo group (no custom code). It shows the
   current branch's history.
-- `AnalysisPanel` — histogram + stats, recomputed (debounced 300 ms) only while visible;
+- `AnalysisPanel` (inside a scroll area) — the only Analysis panel; there used to be a
+  second one on the left. Histogram + stats, recomputed (debounced 300 ms) only while visible;
   big images are downscaled to ~1 MP first so it stays fast.
 
 ---

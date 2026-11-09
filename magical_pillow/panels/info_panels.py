@@ -1,10 +1,10 @@
-"""Right-side Analysis tab (histogram and image stats)."""
+"""Right-side Analysis tab: histogram, image stats, and the pixel under the mouse."""
 from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel,
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QSizePolicy, QVBoxLayout, QWidget)
 
 from .. import imageops
@@ -93,7 +93,7 @@ class AnalysisPanel(QWidget):
 
         form = QFormLayout()
         self.labels = {}
-        for key in ("Size", "Pixels", "Layers", "Mean RGB", "Mean luminance", "Std. deviation",
+        for key in ("Size", "Pixels", "Layers", "Selection", "Mean RGB", "Mean luminance", "Std. deviation",
                     "Transparent", "Unique colors*"):
             lbl = QLabel("—")
             lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -104,10 +104,35 @@ class AnalysisPanel(QWidget):
         note.setEnabled(False)
         note.setWordWrap(True)
         lay.addWidget(note)
+
+        # The pixel under the mouse (this used to be a separate "Analysis" panel on the left).
+        cursor_box = QGroupBox("Under the mouse")
+        cform = QFormLayout(cursor_box)
+        # Let fields fill the row; some styles keep them at their size hint, which left the
+        # empty color swatch only a few pixels wide.
+        cform.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.pos = QLabel("—")
+        self.swatch = QLabel()
+        self.swatch.setFixedHeight(22)
+        self.rgba = QLabel("—")
+        self.hex = QLabel("—")
+        self.hsv = QLabel("—")
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        for lbl in (self.pos, self.rgba, self.hex, self.hsv):
+            lbl.setFont(mono)
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        cform.addRow("Position:", self.pos)
+        cform.addRow("Color:", self.swatch)
+        cform.addRow("RGBA:", self.rgba)
+        cform.addRow("Hex:", self.hex)
+        cform.addRow("HSV:", self.hsv)
+        lay.addWidget(cursor_box)
         lay.addStretch(1)
 
         self._timer = QTimer(self, singleShot=True, interval=300, timeout=self.recompute)
         win.document_changed.connect(self.set_document)
+        win.cursor_info.connect(self.update_cursor)
         self.set_document(win.doc)
 
     def _toggle(self, name, on):
@@ -120,16 +145,42 @@ class AnalysisPanel(QWidget):
 
     def set_document(self, doc):
         if self.doc is not None:
-            for sig in (self.doc.changed, self.doc.layers_changed):
+            for sig, slot in ((self.doc.changed, self.schedule), (self.doc.layers_changed, self.schedule),
+                              (self.doc.selection_changed, self._refresh_selection)):
                 try:
-                    sig.disconnect(self.schedule)
+                    sig.disconnect(slot)
                 except (RuntimeError, TypeError):
                     pass
         self.doc = doc
         if doc is not None:
             doc.changed.connect(self.schedule)
             doc.layers_changed.connect(self.schedule)
+            doc.selection_changed.connect(self._refresh_selection)
         self.recompute()
+        self.update_cursor(None, None)
+
+    def update_cursor(self, pt, color):
+        """Show the pixel under the mouse (from MainWindow.cursor_info)."""
+        if not self.isVisible():
+            return  # it fires on every mouse move; don't bother when nobody sees it
+        if pt is None or color is None:
+            for lbl in (self.pos, self.rgba, self.hex, self.hsv):
+                lbl.setText("—")
+            self.swatch.setStyleSheet("")
+            return
+        self.pos.setText(f"{pt.x()}, {pt.y()}")
+        self.rgba.setText(f"{color.red()}, {color.green()}, {color.blue()}, {color.alpha()}")
+        self.hex.setText(color.name(QColor.NameFormat.HexArgb))
+        h, s, v = color.hsvHue(), color.hsvSaturation(), color.value()
+        self.hsv.setText(f"{max(h, 0)}°, {s * 100 // 255}%, {v * 100 // 255}%")
+        self.swatch.setStyleSheet(f"background: rgba({color.red()},{color.green()},{color.blue()},{color.alpha()});"
+                                  "border: 1px solid palette(mid);")
+
+    def _refresh_selection(self):
+        """Cheap, so it runs straight away instead of waiting for the debounced recompute."""
+        s = self.doc.selection if self.doc is not None else None
+        self.labels["Selection"].setText(
+            "—" if self.doc is None else "none" if s is None else f"{s.width()} × {s.height()} at {s.x()}, {s.y()}")
 
     def schedule(self, *_):
         if self.isVisible():
@@ -147,6 +198,7 @@ class AnalysisPanel(QWidget):
             for l in self.labels.values():
                 l.setText("—")
             return
+        self._refresh_selection()
         if self.source.currentIndex() == 0:
             img = doc.composite()
         else:

@@ -11,8 +11,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QPainter, QTransform, QUndoGroup
-from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QGridLayout, QInputDialog, QLabel,
-                               QMainWindow, QMessageBox, QPushButton, QStackedWidget, QTabWidget, QUndoView,
+from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, QGridLayout, QInputDialog, QLabel,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
 from . import imageops
@@ -23,7 +23,7 @@ from .panels.branches_panel import BranchesPanel
 from .panels.info_panels import AnalysisPanel
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
-from .panels.tool_panels import (ColorsPanel, CursorInfoPanel, DrawingPanel, EffectsPanel, FiltersPanel,
+from .panels.tool_panels import (ColorsPanel, DrawingPanel, EffectsPanel, FiltersPanel,
                                  PlaceholderPanel, TransformPanel, UtilityPanel)
 from .project import FIRST_BRANCH, PROJECT_EXT, Project
 from .tools import TOOL_PANEL, TOOLS, ToolState
@@ -282,7 +282,7 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         grid.setSpacing(4)
         layout = [("Drawing", 0, 0, 1), ("Text", 0, 1, 1), ("Filters", 1, 0, 1), ("Effects", 1, 1, 1),
-                  ("Analysis", 2, 0, 1), ("Utility", 2, 1, 1), ("Animations", 3, 0, 2),
+                  ("Utility", 2, 0, 2), ("Animations", 3, 0, 2),
                   ("Colors Manipulation", 4, 0, 2), ("Transformations", 5, 0, 2)]
         # The buttons are toggles: checked means "this panel's tab is open". Clicking a
         # checked button closes the tab again; the tabs themselves have no close button.
@@ -319,7 +319,7 @@ class MainWindow(QMainWindow):
         # state follows the dock (which can also be hidden from the View menu).
         self.text_dock.toggleViewAction().toggled.connect(self._text_dock_toggled)
 
-        # ---- right: Layers / History / Analysis / Utility
+        # ---- right: Layers / Branches / History / Analysis
         right_tabs = QTabWidget()
         self.layers_panel = LayersPanel(self)
         right_tabs.addTab(self.layers_panel, "Layers")
@@ -329,7 +329,12 @@ class MainWindow(QMainWindow):
         history.setEmptyLabel("<original>")
         right_tabs.addTab(history, "History")
         self.analysis_panel = AnalysisPanel(self)
-        right_tabs.addTab(self.analysis_panel, "Analysis")
+        # In a scroll area: with the cursor info it is taller than a small window.
+        analysis_scroll = QScrollArea()
+        analysis_scroll.setWidgetResizable(True)
+        analysis_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        analysis_scroll.setWidget(self.analysis_panel)
+        right_tabs.addTab(analysis_scroll, "Analysis")
         right_tabs.setMinimumWidth(280)
         self.right_tabs = right_tabs
         self.right_dock = self._dock("Panels", right_tabs, Qt.DockWidgetArea.RightDockWidgetArea)
@@ -418,7 +423,6 @@ class MainWindow(QMainWindow):
         "Drawing": DrawingPanel,
         "Filters": FiltersPanel,
         "Effects": EffectsPanel,
-        "Analysis": CursorInfoPanel,
         "Utility": UtilityPanel,
         "Colors Manipulation": ColorsPanel,
         "Transformations": TransformPanel,

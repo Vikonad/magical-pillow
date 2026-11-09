@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QFont, QImage, QPainter
+from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QScrollArea, QSizePolicy, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget)
@@ -341,79 +341,6 @@ def _action_button(action) -> QPushButton:
     b.setEnabled(action.isEnabled())
     action.enabledChanged.connect(b.setEnabled)
     return b
-
-
-# ---------------------------------------------------------------------------- Analysis (cursor)
-class CursorInfoPanel(_Panel):
-    def __init__(self, win, parent=None):
-        super().__init__("Analysis", win, parent)
-        form = QFormLayout()
-        self.pos = QLabel("—")
-        self.swatch = QLabel()
-        self.swatch.setFixedHeight(28)
-        self.swatch.setAutoFillBackground(True)
-        self.rgba = QLabel("—")
-        self.hex = QLabel("—")
-        self.hsv = QLabel("—")
-        self.sel = QLabel("—")
-        self.size = QLabel("—")
-        mono = QFont("monospace")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        for lbl in (self.pos, self.rgba, self.hex, self.hsv):
-            lbl.setFont(mono)
-            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow("Position:", self.pos)
-        form.addRow("Color:", self.swatch)
-        form.addRow("RGBA:", self.rgba)
-        form.addRow("Hex:", self.hex)
-        form.addRow("HSV:", self.hsv)
-        form.addRow("Image size:", self.size)
-        form.addRow("Selection:", self.sel)
-        self.body.addLayout(form)
-        more = QLabel("See the Analysis tab on the right for the histogram.")
-        more.setWordWrap(True)
-        more.setEnabled(False)
-        self.body.addWidget(more)
-        self.finish()
-        win.cursor_info.connect(self.update_cursor)
-        win.document_changed.connect(self._doc_changed)
-        self._doc = None
-        self._doc_changed(win.doc)
-
-    def update_cursor(self, pt, color):
-        if pt is None:
-            self.pos.setText("—")
-            return
-        self.pos.setText(f"{pt.x()}, {pt.y()}")
-        self.rgba.setText(f"{color.red()}, {color.green()}, {color.blue()}, {color.alpha()}")
-        self.hex.setText(color.name(color.NameFormat.HexArgb))
-        h, s, v = color.hsvHue(), color.hsvSaturation(), color.value()
-        self.hsv.setText(f"{max(h, 0)}°, {s * 100 // 255}%, {v * 100 // 255}%")
-        self.swatch.setStyleSheet(f"background: rgba({color.red()},{color.green()},{color.blue()},{color.alpha()});"
-                                  "border: 1px solid palette(mid);")
-
-    def _doc_changed(self, doc):
-        if self._doc is not None:
-            for sig in (self._doc.selection_changed, self._doc.size_changed):
-                try:
-                    sig.disconnect(self._refresh)
-                except (RuntimeError, TypeError):
-                    pass
-        self._doc = doc
-        if doc is not None:
-            doc.selection_changed.connect(self._refresh)
-            doc.size_changed.connect(self._refresh)
-        self._refresh()
-
-    def _refresh(self):
-        d = self._doc
-        if d is None:
-            self.size.setText("—")
-            self.sel.setText("—")
-            return
-        self.size.setText(f"{d.width} × {d.height}")
-        s = d.selection
-        self.sel.setText("none" if s is None else f"{s.width()} × {s.height()} at {s.x()}, {s.y()}")
 
 
 # ---------------------------------------------------------------------------- Utility
