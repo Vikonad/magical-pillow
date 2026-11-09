@@ -18,6 +18,11 @@ TOOLS = {
     "pan": ("Pan", "H"),
 }
 
+# The panel that has to be open for a tool to work on the canvas (None = always works).
+# You pick tools in the Drawing panel, and type text in the Text panel, so you can't draw
+# or write while that panel is closed.
+TOOL_PANEL = {tid: "Drawing" for tid in TOOLS} | {"text": "Text", "pan": None}
+
 PEN_STYLES = {
     "Solid": Qt.PenStyle.SolidLine,
     "Dash": Qt.PenStyle.DashLine,
@@ -46,6 +51,8 @@ class ToolState(QObject):
     def __init__(self):
         super().__init__()
         self.tool = "brush"
+        # Names of the panels that are open right now (set by MainWindow); see TOOL_PANEL.
+        self.open_panels: set[str] = set()
         # pen
         self.color = QColor("black")
         self.width = 11
@@ -82,6 +89,21 @@ class ToolState(QObject):
         if tool != self.tool:
             self.tool = tool
             self.tool_changed.emit(tool)
+
+    def set_panel_open(self, name: str, is_open: bool):
+        """Record that a panel was opened or closed. Emits `changed`, so canvases update
+        their cursor."""
+        if (name in self.open_panels) != is_open:
+            if is_open:
+                self.open_panels.add(name)
+            else:
+                self.open_panels.discard(name)
+            self.changed.emit()
+
+    def needed_panel(self) -> str | None:
+        """The panel the current tool needs that is closed, or None if the tool works."""
+        panel = TOOL_PANEL[self.tool]
+        return panel if panel is not None and panel not in self.open_panels else None
 
     def paint_color(self) -> QColor:
         c = QColor(self.color)

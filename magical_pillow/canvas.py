@@ -9,6 +9,7 @@ from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMe
                            QPainterPath, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import QWidget
 
+from .cursors import brush_cursor
 from .document import Document
 from .imageops import flood_fill
 from .strokes import BrushTrail, StrokeStyle, draw_shape, shape_bounds, stroke_shape
@@ -223,7 +224,8 @@ class CanvasView(QWidget):
                     p.drawLine(QPointF(x, src.top()), QPointF(x, src.bottom() + 1))
                 for y in range(src.top(), src.bottom() + 2):
                     p.drawLine(QPointF(src.left(), y), QPointF(src.right() + 1, y))
-            if self.tools.tool == "text" and self._hover is not None and self._stroke is None:
+            if (self.tools.tool == "text" and self._hover is not None and self._stroke is None
+                    and self.tools.needed_panel() is None):
                 p.setOpacity(0.6)
                 paint_text(p, self._hover, self._text_params())
             p.restore()
@@ -243,7 +245,8 @@ class CanvasView(QWidget):
             p.setPen(pen)
             p.drawRect(r)
 
-        if self._hover is not None and self.tools.tool in ("brush", "eraser") and not self._panning_mode():
+        if (self._hover is not None and self.tools.tool in ("brush", "eraser") and not self._panning_mode()
+                and self.tools.needed_panel() is None):
             c = self.to_widget(self._hover)
             rad = max(1.0, self.tools.width * self.zoom / 2)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -379,9 +382,15 @@ class CanvasView(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         elif self._panning_mode():
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self.tools.needed_panel() is not None:
+            self.setCursor(Qt.CursorShape.ArrowCursor)  # the tool's panel is closed: can't draw here
         elif self.tools.tool == "text":
             self.setCursor(Qt.CursorShape.IBeamCursor)
-        elif self.tools.tool in ("brush", "eraser"):
+        elif self.tools.tool == "brush":
+            # A paint brush with its tip on the hotspot, tip in the pen color. The size ring
+            # drawn in paintEvent still shows how wide the stroke will be.
+            self.setCursor(brush_cursor(self.tools.color, self.devicePixelRatioF()))
+        elif self.tools.tool == "eraser":
             self.setCursor(Qt.CursorShape.BlankCursor if self.tools.width * self.zoom > 4 else Qt.CursorShape.CrossCursor)
         elif self.tools.tool == "fill":
             self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -399,6 +408,11 @@ class CanvasView(QWidget):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         tool = self.tools.tool
+        # Tools only work while their panel is open (tools.TOOL_PANEL).
+        if (panel := self.tools.needed_panel()) is not None:
+            verb = "write" if tool == "text" else "use this tool"
+            self.message.emit(f"Open the {panel} panel to {verb}")
+            return
         shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if tool in STROKE_TOOLS:
             self._begin_stroke(pt, shift)

@@ -29,7 +29,7 @@ Requires Python 3.10+.
   a reel cover and a YouTube thumbnail made from it, each with its own size, layers and history
 - **Unlimited undo/redo** with a History panel. The history remembers what you did (stroke
   points, filter settings…) instead of copies of the image, so it uses very little memory
-- **Histogram & image stats**, color palette
+- **Histogram & image stats**
 - Save as `.mpillow` (zip of PNG layers, all branches); export to PNG, JPEG, WebP, BMP, TIFF
 
 Not implemented yet: Animations, AI tools.

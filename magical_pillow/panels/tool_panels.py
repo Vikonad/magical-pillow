@@ -137,14 +137,14 @@ class DrawingPanel(_Panel):
         self.finish()
 
         t.changed.connect(self.sync)
-        t.tool_changed.connect(lambda _: self.sync())
+        t.tool_changed.connect(self.sync)
         self.sync()
 
     def _style_changed(self, s):
         self.win.tools.set(style=s)
         self.dash.setEnabled(s == "Custom Dash")
 
-    def sync(self):
+    def sync(self, *_):
         t = self.win.tools
         widgets = [self.width_spin, self.opacity, self.style, self.dash, self.dash_offset, self.cap,
                    self.join, self.miter, self.aa, self.fill_shapes, self.tolerance]
@@ -258,7 +258,7 @@ class ColorsPanel(_Panel):
 
         self._timer = QTimer(self, singleShot=True, interval=80, timeout=self._update_preview)
         self._update_labels()
-        win.document_changed.connect(lambda _: self.reset())
+        win.document_changed.connect(self.reset)
 
     def params(self) -> dict:
         v = {k: s.value() for k, s in self.sliders.items()}
@@ -301,7 +301,7 @@ class ColorsPanel(_Panel):
         self.win.run_pil_op(imageops.adjust, "Adjust colors", params)
         self.reset()
 
-    def reset(self):
+    def reset(self, *_):
         self._timer.stop()
         for key, _, _, _, default in self.SLIDERS:
             with QSignalBlocker(self.sliders[key]):
@@ -421,26 +421,30 @@ class UtilityPanel(_Panel):
     def __init__(self, win, parent=None):
         super().__init__("Utility", win, parent)
         a = win.actions_by_name
+        # One button per row, like the Transformations panel. Two per row needed ~310 px
+        # ("Paste as New Layer", "Import Image as Layer…"), wider than the dock (~246 px),
+        # so the buttons were cut off and a horizontal scrollbar appeared.
         view = QGroupBox("View")
-        lay = QGridLayout(view)
-        for i, key in enumerate(("zoom_in", "zoom_out", "zoom_fit", "zoom_100")):
-            lay.addWidget(_action_button(a[key]), i // 2, i % 2)
-        grid = QCheckBox("Show pixel grid when zoomed in")
+        lay = QVBoxLayout(view)
+        for key in ("zoom_in", "zoom_out", "zoom_fit", "zoom_100"):
+            lay.addWidget(_action_button(a[key]))
+        grid = QCheckBox("Show pixel grid")  # short, so it fits the dock width
+        grid.setToolTip("Show a grid between pixels when zoomed in to 800% or more")
         grid.setChecked(True)
         grid.toggled.connect(win.set_pixel_grid)
-        lay.addWidget(grid, 2, 0, 1, 2)
+        lay.addWidget(grid)
         self.body.addWidget(view)
 
         edit = QGroupBox("Selection && Clipboard")
-        lay = QGridLayout(edit)
-        for i, key in enumerate(("select_all", "deselect", "copy", "cut", "paste", "clear")):
-            lay.addWidget(_action_button(a[key]), i // 2, i % 2)
+        lay = QVBoxLayout(edit)
+        for key in ("select_all", "deselect", "copy", "cut", "paste", "clear"):
+            lay.addWidget(_action_button(a[key]))
         self.body.addWidget(edit)
 
         layer = QGroupBox("Layers")
-        lay = QGridLayout(layer)
-        for i, key in enumerate(("merge_down", "flatten", "import_layer", "duplicate_layer")):
-            lay.addWidget(_action_button(a[key]), i // 2, i % 2)
+        lay = QVBoxLayout(layer)
+        for key in ("merge_down", "flatten", "import_layer", "duplicate_layer"):
+            lay.addWidget(_action_button(a[key]))
         self.body.addWidget(layer)
         self.finish()
 

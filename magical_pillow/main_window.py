@@ -20,13 +20,13 @@ from .canvas import CanvasView
 from .dialogs import NewProjectDialog, ResizeDialog
 from .document import Document, Layer, new_image
 from .panels.branches_panel import BranchesPanel
-from .panels.info_panels import AnalysisPanel, UtilityTab
+from .panels.info_panels import AnalysisPanel
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
 from .panels.tool_panels import (ColorsPanel, CursorInfoPanel, DrawingPanel, EffectsPanel, FiltersPanel,
                                  PlaceholderPanel, TransformPanel, UtilityPanel)
 from .project import FIRST_BRANCH, PROJECT_EXT, Project
-from .tools import TOOLS, ToolState
+from .tools import TOOL_PANEL, TOOLS, ToolState
 
 APP_TITLE = "Magical Pillow"
 
@@ -221,7 +221,7 @@ class MainWindow(QMainWindow):
         A("delete_branch", "&Delete Branch", self.delete_branch)
         # Tools (single-key shortcuts)
         for tid, (label, key) in TOOLS.items():
-            A(f"tool_{tid}", label, lambda t=tid: self.tools.set_tool(t), key, needs_doc=False)
+            A(f"tool_{tid}", label, lambda t=tid: self.choose_tool(t), key, needs_doc=False)
         A("swap_colors", "Swap Pen/Fill Colors", lambda: self.tools.set(
             color=QColor(self.tools.fill_color), fill_color=QColor(self.tools.color)), "X", needs_doc=False)
         A("brush_smaller", "Smaller Brush", lambda: self.tools.set(width=max(1, round(self.tools.width / 1.2))), "[",
@@ -284,18 +284,23 @@ class MainWindow(QMainWindow):
         layout = [("Drawing", 0, 0, 1), ("Text", 0, 1, 1), ("Filters", 1, 0, 1), ("Effects", 1, 1, 1),
                   ("Analysis", 2, 0, 1), ("Utility", 2, 1, 1), ("Animations", 3, 0, 2),
                   ("Colors Manipulation", 4, 0, 2), ("Transformations", 5, 0, 2)]
+        # The buttons are toggles: checked means "this panel's tab is open". Clicking a
+        # checked button closes the tab again; the tabs themselves have no close button.
+        self.panel_buttons: dict[str, QPushButton] = {}
         for name, r, c, span in layout:
             b = QPushButton(name)
-            b.clicked.connect(lambda _=False, n=name: self.open_panel(n))
+            b.setCheckable(True)
+            b.clicked.connect(self._panel_button_clicked)
             grid.addWidget(b, r, c, 1, span)
+            self.panel_buttons[name] = b
+        # Tabs are kept in the same order as the buttons, whatever order they're opened in.
+        self._panel_order = [name for name, *_ in layout]
         tl.addLayout(grid)
         tl.addSpacing(6)
         self.panel_tabs = QTabWidget()
         self.panel_tabs.setDocumentMode(True)
-        self.panel_tabs.setTabsClosable(True)
-        self.panel_tabs.tabCloseRequested.connect(self._close_panel)
         tl.addWidget(self.panel_tabs, 1)
-        self.panels: dict[str, QWidget] = {}
+        self.panels: dict[str, QWidget] = {}  # every panel made so far, open or closed
 
         left_tabs = QTabWidget()
         left_tabs.addTab(tools_page, "Tools")
@@ -310,6 +315,9 @@ class MainWindow(QMainWindow):
         bottom_tabs = QTabWidget()
         bottom_tabs.addTab(self.text_panel, "Text")
         self.text_dock = self._dock("Text", bottom_tabs, Qt.DockWidgetArea.BottomDockWidgetArea)
+        # The "Text" button shows/hides the Text dock instead of a tab, so its checked
+        # state follows the dock (which can also be hidden from the View menu).
+        self.text_dock.toggleViewAction().toggled.connect(self._text_dock_toggled)
 
         # ---- right: Layers / History / Analysis / Utility
         right_tabs = QTabWidget()
@@ -322,15 +330,14 @@ class MainWindow(QMainWindow):
         right_tabs.addTab(history, "History")
         self.analysis_panel = AnalysisPanel(self)
         right_tabs.addTab(self.analysis_panel, "Analysis")
-        right_tabs.addTab(UtilityTab(self), "Utility")
         right_tabs.setMinimumWidth(280)
         self.right_tabs = right_tabs
         self.right_dock = self._dock("Panels", right_tabs, Qt.DockWidgetArea.RightDockWidgetArea)
 
         self.resizeDocks([self.left_dock, self.right_dock], [260, 300], Qt.Orientation.Horizontal)
         self.resizeDocks([self.text_dock], [130], Qt.Orientation.Vertical)
-        self.open_panel("Filters", focus=False)
-        self.open_panel("Drawing")
+        # Everything starts closed; the buttons open what you need.
+        self.text_dock.hide()
 
     def _build_menus(self):
         mb = self.menuBar()
@@ -417,29 +424,69 @@ class MainWindow(QMainWindow):
         "Transformations": TransformPanel,
     }
 
+    def _panel_button_clicked(self, checked: bool):
+        """A category button was clicked: open its panel if it was closed, else close it."""
+        name = next(n for n, b in self.panel_buttons.items() if b is self.sender())
+        if checked:
+            self.open_panel(name)
+        else:
+            self.close_panel(name)
+
     def open_panel(self, name: str, focus: bool = True):
+        """Open the panel's tab (making the panel the first time) and check its button."""
         if name == "Text":
             self.text_dock.show()
             self.tools.set_tool("text")
             self.text_panel.edit.setFocus()
             return
-        if name not in self.panels:
+        panel = self.panels.get(name)
+        if panel is None:
             if name == "Animations":
                 panel = PlaceholderPanel("Animations", "Frame-based animation is not implemented yet.", self)
             else:
                 panel = self.PANEL_FACTORIES[name](self)
             self.panels[name] = panel
-            self.panel_tabs.addTab(panel, "Colors" if name == "Colors Manipulation" else name)
+        if self.panel_tabs.indexOf(panel) == -1:
+            # Insert after the open tabs whose buttons come before this one.
+            pos = self._panel_order.index(name)
+            index = sum(1 for n in self._panel_order[:pos]
+                        if n in self.panels and self.panel_tabs.indexOf(self.panels[n]) != -1)
+            self.panel_tabs.insertTab(index, panel, "Colors" if name == "Colors Manipulation" else name)
+        self._set_panel_open(name, True)
         self.left_dock.show()
         if focus:
-            self.panel_tabs.setCurrentWidget(self.panels[name])
+            self.panel_tabs.setCurrentWidget(panel)
 
-    def _close_panel(self, index: int):
-        w = self.panel_tabs.widget(index)
-        name = next(k for k, v in self.panels.items() if v is w)
-        del self.panels[name]
-        self.panel_tabs.removeTab(index)
-        w.deleteLater()
+    def close_panel(self, name: str):
+        """Close the panel's tab and uncheck its button.
+
+        The panel itself is kept (hidden, still a child of the tab widget), so opening it
+        again is instant and keeps its settings. There is one of each panel per window, so
+        this doesn't grow memory.
+        """
+        if name == "Text":
+            self.text_dock.hide()
+            return
+        panel = self.panels.get(name)
+        if panel is not None and (i := self.panel_tabs.indexOf(panel)) != -1:
+            self.panel_tabs.removeTab(i)
+            panel.hide()  # removeTab doesn't hide it; hiding also cancels the Colors preview
+        self._set_panel_open(name, False)
+
+    def _set_panel_open(self, name: str, is_open: bool):
+        """Keep the button and ToolState (which gates the canvas tools) in step with the panel."""
+        self.panel_buttons[name].setChecked(is_open)
+        self.tools.set_panel_open(name, is_open)
+
+    def _text_dock_toggled(self, shown: bool):
+        self._set_panel_open("Text", shown)
+
+    def choose_tool(self, tool: str):
+        """Tool shortcut / Tools menu: pick the tool and open the panel it needs, so the
+        tool works right away (you can't draw or write with that panel closed)."""
+        self.tools.set_tool(tool)
+        if (panel := TOOL_PANEL[tool]) is not None:
+            self.open_panel(panel)
 
     def set_pixel_grid(self, on: bool):
         self.show_pixel_grid = on

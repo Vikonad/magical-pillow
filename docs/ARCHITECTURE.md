@@ -70,6 +70,7 @@ magical_pillow/
 ├── project.py              Project: the branches of one file, .mpillow save/load
 ├── document.py             Document, Layer, undo history (actions + checkpoints)
 ├── canvas.py               CanvasView: rendering, zoom/pan, all mouse tools
+├── cursors.py              custom mouse cursors drawn in code (the paint-brush cursor)
 ├── strokes.py              how brush/eraser/line/rect/ellipse strokes are drawn (shared by canvas + undo)
 ├── tools.py                ToolState + the tool list + pen style tables
 ├── imageops.py             QImage <-> Pillow conversion, filters, effects, flood fill
@@ -81,7 +82,7 @@ magical_pillow/
     ├── text_panel.py       bottom "Text" panel
     ├── layers_panel.py     right "Layers" tab
     ├── branches_panel.py   right "Branches" tab
-    └── info_panels.py      right "Analysis" (histogram) and "Utility" (palette) tabs
+    └── info_panels.py      right "Analysis" tab (histogram and stats)
 ```
 
 Dependency direction (arrows = "imports"):
@@ -274,6 +275,13 @@ re-fits whenever the window is resized.
 
 ### Mouse → tools
 
+`_update_cursor()` picks the cursor: hand cursors while panning, a plain arrow when the
+tool's panel is closed, and otherwise one per tool. The **brush** uses
+`cursors.brush_cursor(color, dpr)`: a small paint brush drawn with `QPainter`, its bristle
+tip on the hotspot and painted in the pen color. It is cached per color, because
+`_update_cursor` runs on every `ToolState.changed`. The size ring is still drawn in
+`paintEvent`. The eraser hides the cursor and shows only the ring.
+
 `mousePressEvent` dispatches on `tools.tool`:
 
 | Tool | What happens |
@@ -336,6 +344,14 @@ transparency instead of color).
   - change tool with `tools.set_tool("eraser")` → emits `tool_changed`
   - `make_pen()` builds the `QPen` from the settings, `make_font()` the `QFont`
     (font size is in **image pixels**, not points).
+- **Tools only work while their panel is open.** `TOOL_PANEL` maps each tool to the panel
+  it needs: "Text" for the text tool, nothing for pan, "Drawing" for all the others
+  (you pick them there). `MainWindow` keeps `tools.open_panels` up to date;
+  `tools.needed_panel()` returns the closed panel the current tool needs, or `None`. The
+  canvas checks it in `mousePressEvent` (does nothing and shows "Open the … panel" in the
+  status bar), in `_update_cursor` (plain arrow cursor) and before drawing the brush ring
+  and text preview. Space/middle-button panning always works. Tool shortcuts and the
+  Tools menu go through `MainWindow.choose_tool()`, which also opens the needed panel.
 
 Panels both *write* to `ToolState` (user edits a widget) and *read* from it (`sync()` when
 `changed` fires — e.g. the picker changes the color, the Drawing panel's swatch updates).
@@ -389,8 +405,8 @@ the Fill tool.
 ┌ menu bar ─────────────────────────────────────────────────────────────────┐
 ├ left dock ──────┬ central: QStackedWidget ─────────────┬ right dock ───────┤
 │ [Tools][AI]     │  page 0: "No project is open"        │ [Layers][Branches]│
-│ category buttons│  page 1: QTabWidget of ProjectViews  │ [History][Analysis│
-│                 │  (each a QStackedWidget of one       │ [Utility]         │
+│ category buttons│  page 1: QTabWidget of ProjectViews  │ [History]         │
+│                 │  (each a QStackedWidget of one       │ [Analysis]        │
 │                 │   CanvasView per branch)             │                   │
 │ ─────────────── │                                      │                   │
 │ panel tabs      ├ bottom dock: [Text] ─────────────────┤                   │
@@ -454,17 +470,31 @@ cover" and "youtube thumbnail" branches made from it and resized. They live in o
 
 All panels get `win` (the `MainWindow`) in their constructor.
 
-**Left dock** (`panels/tool_panels.py`): the category buttons call
-`win.open_panel(name)`, which creates the panel the first time (using
-`PANEL_FACTORIES`) and adds it as a closable tab. "Text" instead focuses the bottom dock
-and selects the Text tool.
+**Left dock** (`panels/tool_panels.py`): the category buttons are **checkable toggles**:
+checked means that panel's tab is open. Clicking a button calls `win.open_panel(name)` or
+`win.close_panel(name)`. The tabs have no close button; the buttons are the only way to
+close them. **Everything starts closed** (including the Text dock).
+
+- `open_panel` creates the panel the first time (using `PANEL_FACTORIES`), inserts its
+  tab in **button order** (`_panel_order`), checks the button and shows the tab. Other code
+  (the "Adjust Colors…" menu item, running a filter from the menu) also calls it, and the
+  button follows.
+- `close_panel` only removes the tab and hides the panel; the panel object stays in
+  `self.panels`, so reopening is instant and keeps its settings. There is one of each
+  panel per window, so this doesn't grow memory. Hiding also cancels the Colors preview.
+- "Text" is different: it shows/hides the bottom Text dock (and selects the Text tool when
+  opening). Its checked state follows the dock's `toggleViewAction()`, so hiding the dock
+  from the View menu unchecks it too.
+- Both go through `_set_panel_open(name, open)`, which sets the button and tells
+  `ToolState.set_panel_open()`. That is what stops you drawing with a closed panel (see
+  section 6).
 
 | Panel | Notes |
 |---|---|
 | `DrawingPanel` | tool buttons + pen/shape/fill settings; two-way synced with `ToolState` |
 | `FiltersPanel` / `EffectsPanel` | generated from `imageops.FILTERS` / `EFFECTS` (`_OpListPanel`) |
 | `ColorsPanel` | sliders → debounced (80 ms) live preview via `doc.set_preview`; Apply commits; hiding the panel cancels the preview |
-| `TransformPanel`, `UtilityPanel` | just buttons wired to existing `QAction`s (`_action_button`) |
+| `TransformPanel`, `UtilityPanel` | just buttons wired to existing `QAction`s (`_action_button`), one per row so they fit the dock width |
 | `CursorInfoPanel` | pixel position/color under the mouse, image & selection size |
 | `PlaceholderPanel` | Animations and AI (not implemented yet) |
 
@@ -489,8 +519,6 @@ clears it) and the text itself; all stored in `ToolState`.
   current branch's history.
 - `AnalysisPanel` — histogram + stats, recomputed (debounced 300 ms) only while visible;
   big images are downscaled to ~1 MP first so it stays fast.
-- `UtilityTab` — color palette (left-click = pen color, right-click = shape fill color) and
-  recent colors.
 
 ---
 

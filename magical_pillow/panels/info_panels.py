@@ -1,11 +1,11 @@
-"""Right-side Analysis (histogram) and Utility (color palette) tabs."""
+"""Right-side Analysis tab (histogram and image stats)."""
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
-                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel,
+                               QSizePolicy, QVBoxLayout, QWidget)
 
 from .. import imageops
 from .tool_panels import _title
@@ -182,85 +182,3 @@ class AnalysisPanel(QWidget):
             for k in ("Mean RGB", "Mean luminance", "Std. deviation", "Unique colors*"):
                 L[k].setText("—")
         L["Transparent"].setText(f"{100 * (1 - visible.mean()):.1f}%")
-
-
-# ---------------------------------------------------------------------------- palette
-DEFAULT_PALETTE = [
-    "#000000", "#404040", "#808080", "#c0c0c0", "#ffffff", "#7f0000", "#ff0000", "#ff7f7f",
-    "#7f3f00", "#ff7f00", "#ffbf7f", "#7f7f00", "#ffff00", "#ffff7f", "#007f00", "#00ff00",
-    "#7fff7f", "#007f7f", "#00ffff", "#7fffff", "#00007f", "#0000ff", "#7f7fff", "#3f007f",
-    "#7f00ff", "#bf7fff", "#7f007f", "#ff00ff", "#ff7fff", "#3daee9", "#1d99f3", "#f67400",
-]
-
-
-class Swatch(QPushButton):
-    picked = Signal(QColor, bool)  # color, is_secondary (right click)
-
-    def __init__(self, color: QColor, parent=None):
-        super().__init__(parent)
-        self.color = QColor(color)
-        self.setFixedSize(24, 24)
-        self.setToolTip(f"{self.color.name()} — left-click: pen color, right-click: fill color")
-        self.clicked.connect(lambda: self.picked.emit(self.color, False))
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(lambda _: self.picked.emit(self.color, True))
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.fillRect(self.rect().adjusted(1, 1, -1, -1), self.color)
-        p.setPen(QPen(self.palette().mid().color(), 1))
-        p.drawRect(self.rect().adjusted(1, 1, -2, -2))
-        p.end()
-
-
-class UtilityTab(QWidget):
-    def __init__(self, win, parent=None):
-        super().__init__(parent)
-        self.win = win
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.addWidget(_title("Palette"))
-        grid = QGridLayout()
-        grid.setSpacing(3)
-        for i, c in enumerate(DEFAULT_PALETTE):
-            s = Swatch(QColor(c))
-            s.picked.connect(self._picked)
-            grid.addWidget(s, i // 8, i % 8)
-        lay.addLayout(grid)
-
-        lay.addWidget(QLabel("Recent colors:"))
-        self.recent_grid = QGridLayout()
-        self.recent_grid.setSpacing(3)
-        lay.addLayout(self.recent_grid)
-        self.recent: list[QColor] = []
-
-        swap = QPushButton("Swap pen ⇄ fill color")
-        swap.clicked.connect(self._swap)
-        lay.addWidget(swap)
-        lay.addStretch(1)
-        win.tools.changed.connect(self._track_recent)
-        self._track_recent()
-
-    def _picked(self, color, secondary):
-        if secondary:
-            self.win.tools.set(fill_color=QColor(color))
-        else:
-            self.win.tools.set(color=QColor(color))
-
-    def _swap(self):
-        t = self.win.tools
-        t.set(color=QColor(t.fill_color), fill_color=QColor(t.color))
-
-    def _track_recent(self):
-        c = self.win.tools.color
-        if any(r.rgba() == c.rgba() for r in self.recent[:1]):
-            return
-        self.recent = [QColor(c)] + [r for r in self.recent if r.rgba() != c.rgba()][:15]
-        while self.recent_grid.count():
-            w = self.recent_grid.takeAt(0).widget()
-            if w:
-                w.deleteLater()
-        for i, col in enumerate(self.recent):
-            s = Swatch(col)
-            s.picked.connect(self._picked)
-            self.recent_grid.addWidget(s, i // 8, i % 8)
