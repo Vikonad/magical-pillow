@@ -493,6 +493,271 @@ def pointillism(pim, size=6, coverage=100, variation=30, background="#f6f1e7", s
     return _rgb_image(fn)(pim)
 
 
+# --------------------------------------------------------------------------- light and glow
+# Light is added with "screen" (1 − (1 − a)(1 − b)): it brightens, never goes past white,
+# and black light changes nothing. Positions (center X/Y) are % of the area being
+# changed (the selection's bounding box, or the whole layer). Sizes are % of the area's
+# shorter side, so an effect looks the same on a small and a big image.
+
+def _screen(a, light):
+    return 1 - (1 - a) * (1 - np.clip(light, 0, 1))
+
+
+def _soft_blur(x, sigma):
+    """Gaussian blur that stays fast for huge radii: blur a smaller copy, scale it back up.
+    Fine for glows and light (smooth anyway); not for sharp detail."""
+    cv2 = _cv()
+    h, w = x.shape[:2]
+    f = max(1.0, sigma / 4)
+    if f <= 1.5:
+        return _gauss(x, sigma)
+    sw, sh = max(1, round(w / f)), max(1, round(h / f))
+    small = cv2.resize(x, (sw, sh), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / f, borderType=cv2.BORDER_REPLICATE)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _work_size(w, h, long_side=1200):
+    """Size of a smaller copy (long side ≤ long_side) for smooth layers like light."""
+    f = max(1.0, max(w, h) / long_side)
+    return max(1, round(w / f)), max(1, round(h / f)), f
+
+
+def _upscale(x, w, h):
+    return _cv().resize(x, (w, h), interpolation=_cv().INTER_CUBIC)
+
+
+def lens_flare(pim, center_x=25, center_y=25, size=100, brightness=80, color="#ffd8a0"):
+    """Camera lens flare from a bright light at (center X, center Y): a hot core with a
+    glow and star rays, a faint rainbow halo, and a row of colored "ghost" discs on the
+    line from the light through the middle of the picture. `color` tints the light."""
+    def fn(a):
+        h, w = a.shape[:2]
+        sw, sh, f = _work_size(w, h, 1600)
+        ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        sx, sy = (sw - 1) * center_x / 100, (sh - 1) * center_y / 100
+        unit = min(sw, sh) * size / 100                    # 1 unit = shorter side at 100 %
+        dx, dy = xs - sx, ys - sy
+        r = np.sqrt(dx * dx + dy * dy) / unit
+        tint = _rgb01(color)
+        light = np.zeros((sh, sw, 3), np.float32)
+        # core + glow
+        light += (np.exp(-(r / 0.03) ** 2) * 1.2 + np.exp(-r / 0.12) * 0.5)[..., None] * (0.5 + 0.5 * tint)
+        light += (np.exp(-r / 0.35) * 0.18)[..., None] * tint
+        # star rays (6 points) and a wide horizontal streak (like a wide-screen lens)
+        ang = np.arctan2(dy, dx)
+        rays = np.abs(np.cos(3 * ang)) ** 60 * np.exp(-r / 0.25) * 0.6
+        streak = np.exp(-(dy / unit / 0.006) ** 2) * np.exp(-np.abs(dx) / unit / 0.9) * 0.5
+        light += (rays + streak)[..., None] * (0.4 + 0.6 * tint)
+        # rainbow halo: a thin ring, red outside, blue inside
+        for ch, rad in zip(range(3), (0.47, 0.45, 0.43)):
+            light[..., ch] += np.exp(-((r - rad) / 0.018) ** 2) * 0.12
+        # ghosts: discs along the line light → center → beyond
+        cx, cy = (sw - 1) / 2, (sh - 1) / 2
+        ghosts = [(0.35, 0.05, "#7fdcff", 0.20), (0.6, 0.02, "#ffd27f", 0.30), (0.85, 0.09, "#9dff9d", 0.12),
+                  (1.25, 0.04, "#ff9de2", 0.22), (1.5, 0.14, "#8fb3ff", 0.10), (1.8, 0.03, "#ffffff", 0.25),
+                  (2.1, 0.07, "#ffb37f", 0.12)]
+        for t, rad, col, alpha in ghosts:
+            gx, gy = sx + (cx - sx) * t, sy + (cy - sy) * t
+            d = np.sqrt((xs - gx) ** 2 + (ys - gy) ** 2) / unit
+            disc = np.clip((rad - d) / (rad * 0.25), 0, 1) * (0.6 + 0.4 * np.clip(d / rad, 0, 1))  # brighter rim
+            light += (disc * alpha)[..., None] * _rgb01(col)
+        light = _upscale(light * (brightness / 80), w, h)
+        return _screen(a, light)
+    return _rgb_image(fn)(pim)
+
+
+def god_rays(pim, center_x=50, center_y=10, length=60, threshold=70, intensity=70, color="#fff0c8"):
+    """Sun rays / god rays: shafts of light streaming out from (center X, center Y), cast
+    by the bright parts of the picture (brighter than `threshold` %) — like sun through
+    trees, clouds or a window. `length` is how far the rays reach."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        sw, sh, f = _work_size(w, h, 1000)
+        small = cv2.resize(a, (sw, sh), interpolation=cv2.INTER_AREA)
+        t = threshold / 100
+        lum = _luma(small)
+        # the light source itself always shines, plus the bright areas
+        sx, sy = (sw - 1) * center_x / 100, (sh - 1) * center_y / 100
+        ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        src = np.exp(-((xs - sx) ** 2 + (ys - sy) ** 2) / (0.03 * min(sw, sh)) ** 2)
+        mask = np.maximum(_smoothstep(t - 0.08, t + 0.08, lum), src)
+        # Rays: average of copies of the mask, each pulled a bit more towards the source
+        # (a zoom blur centered on the source), with later copies weaker.
+        n = 64
+        rays = np.zeros_like(mask)
+        total = 0.0
+        for i in range(n):
+            s = 1 - (length / 100) * i / n                  # sample nearer the source
+            wgt = 0.97 ** i
+            m = np.float32([[s, 0, sx * (1 - s)], [0, s, sy * (1 - s)]])
+            rays += cv2.warpAffine(mask, m, (sw, sh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                   borderMode=cv2.BORDER_CONSTANT) * wgt
+            total += wgt
+        rays = _gauss(rays / total, 1.0)
+        rays = np.clip(rays * 2.2, 0, 1) ** 1.3
+        light = _upscale(rays, w, h)[..., None] * _rgb01(color) * (intensity / 70)
+        return _screen(a, light)
+    return _rgb_image(fn)(pim)
+
+
+def glow_bloom(pim, radius=3.0, threshold=60, intensity=60):
+    """Glow / bloom: the bright parts of the picture spill soft light around them, like a
+    dreamy lens or a bright window in a dark room. `radius` is % of the shorter side;
+    only areas brighter than `threshold` % glow."""
+    def fn(a):
+        h, w = a.shape[:2]
+        t = threshold / 100
+        lum = _luma(a)
+        bright = a * (np.clip(lum - t, 0, None) / max(1e-3, 1 - t))[..., None]
+        sigma = max(0.5, min(w, h) * radius / 100)
+        # three sizes together: a tight glow near the light, a wide haze further out
+        glow = (_soft_blur(bright, sigma * 0.4) + _soft_blur(bright, sigma) + _soft_blur(bright, sigma * 2.5)) / 3
+        return _screen(a, glow * (intensity / 12))
+    return _rgb_image(fn)(pim)
+
+
+NEON_COLORS = ["Image colors", "One color"]
+
+
+def neon_glow(pim, width=2.0, glow=2.0, darkness=80, mode="Image colors", color="#00f0ff"):
+    """Neon: the outlines of shapes turn into glowing tubes of light on a darkened
+    picture. `glow` is the halo size in % of the shorter side; "Image colors" makes each
+    tube the (fully saturated) color of the picture under it."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        lum = _gauss(_luma(a), max(0.5, width / 2))
+        gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3)
+        edge = np.sqrt(gx * gx + gy * gy) / 4                  # 1 = a black→white step
+        edge = _smoothstep(0.04, 0.16, edge)
+        if mode == "One color":
+            col = np.broadcast_to(_rgb01(color), a.shape)
+        else:
+            # the picture's colors at full saturation and brightness
+            mx = np.maximum(a.max(-1, keepdims=True), 1e-3)
+            mn = a.min(-1, keepdims=True)
+            col = (a - mn) / np.maximum(mx - mn, 1e-3)
+            col = np.where(mx - mn < 0.04, 1.0, col)            # grays → white tubes
+            col = _gauss(col, 2.0)
+        tube = edge[..., None] * col
+        sigma = max(0.5, min(w, h) * glow / 100)
+        halo = _soft_blur(tube, sigma) * 1.2 + _soft_blur(tube, sigma * 0.3) * 0.8
+        core = edge[..., None] * 0.6                            # a white-hot center line
+        base = a * (1 - darkness / 100)
+        return _screen(base, tube + halo + core * edge[..., None])
+    return _rgb_image(fn)(pim)
+
+
+def spotlight(pim, center_x=50, center_y=45, size=40, softness=50, darkness=75, color="#fff2d8"):
+    """A spotlight on (center X, center Y): a round pool of (tinted) light, and the rest
+    of the picture dark. `size` is the spot's radius in % of the shorter side."""
+    def fn(a):
+        h, w = a.shape[:2]
+        sw, sh, f = _work_size(w, h, 1600)
+        ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        sx, sy = (sw - 1) * center_x / 100, (sh - 1) * center_y / 100
+        r = np.sqrt((xs - sx) ** 2 + (ys - sy) ** 2) / max(1.0, min(sw, sh) * size / 100)
+        soft = max(0.02, softness / 100)
+        spot = 1 - _smoothstep(1 - soft, 1 + soft * 0.5, r)
+        spot = _upscale(spot, w, h)[..., None]
+        ambient = 1 - darkness / 100
+        tint = _rgb01(color) / max(float(_rgb01(color).max()), 1e-3)
+        lit = a * (ambient + (1 - ambient) * spot) * (1 + (tint * 1.15 - 1) * spot)
+        return lit
+    return _rgb_image(fn)(pim)
+
+
+GLARE_POINTS = ["4", "6", "8"]
+
+
+def glare(pim, threshold=80, length=10, points="4", angle=45, intensity=60):
+    """Glare / star filter: every bright highlight (above `threshold` %) shines with thin
+    rays of light (4, 6 or 8 points), like a star filter on a camera or the sun on chrome.
+    `length` is % of the shorter side."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        sw, sh, f = _work_size(w, h, 1600)
+        small = cv2.resize(a, (sw, sh), interpolation=cv2.INTER_AREA)
+        t = threshold / 100
+        lum = _luma(small)
+        hi = small * _smoothstep(min(t, 0.99), min(1.0, t + 0.1), lum)[..., None]
+        # Stars come from small, sharp highlights; a big bright area (sky) gets only a
+        # little, or it would turn into a wall of rays.
+        L0 = max(3, int(min(sw, sh) * length / 100))
+        peak = _smoothstep(0.0, 0.12, lum - _gauss(lum, max(2.0, L0 / 6)))
+        hi *= (0.15 + 0.85 * peak)[..., None]
+        n = int(points) // 2                                # each line gives 2 points
+        L = max(3, int(min(sw, sh) * length / 100))
+        size = 2 * L + 1
+        rays = np.zeros_like(hi)
+        for i in range(n):
+            # a line through the center whose weight fades towards the ends
+            k = np.zeros((size, size), np.float32)
+            th = np.radians(angle + i * 180 / n)
+            steps = np.linspace(-L, L, 4 * L + 1)
+            px = np.clip(np.round(L + steps * np.cos(th)).astype(int), 0, size - 1)
+            py = np.clip(np.round(L - steps * np.sin(th)).astype(int), 0, size - 1)
+            np.add.at(k, (py, px), np.exp(-np.abs(steps) / (L / 4)))
+            k /= k.sum()
+            rays += cv2.filter2D(hi, -1, k * 8, borderType=cv2.BORDER_CONSTANT)
+        rays += _gauss(hi, max(1.0, L / 20)) * 1.5           # a small glow at each highlight
+        light = _upscale(rays, w, h) * (intensity / 60)
+        return _screen(a, light)
+    return _rgb_image(fn)(pim)
+
+
+LEAK_STYLES = {
+    "Warm": ["#ff5a1f", "#ffb347", "#ffe08a"],
+    "Red": ["#ff1f3d", "#ff6a3d", "#ffb0a0"],
+    "Golden": ["#ffb000", "#ffd966", "#fff0b0"],
+    "Cool": ["#3da5ff", "#a46bff", "#7fffd4"],
+    "Rainbow": ["#ff3b3b", "#ffd23b", "#3bff9d", "#3bb8ff", "#c13bff"],
+}
+LEAK_SIDES = ["Left", "Right", "Top", "Bottom", "Random"]
+
+
+def light_leak(pim, style="Warm", side="Left", amount=60, size=50, seed=None):
+    """Film light leak: soft blotches of warm (or other) light bleeding in from one edge,
+    where light got into an old camera. Random layout from the seed."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        sw, sh, f = _work_size(w, h, 400)                    # the leak is very smooth
+        ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        ys /= max(1, sh - 1)
+        xs /= max(1, sw - 1)
+        sd = side if side != "Random" else LEAK_SIDES[int(rng.integers(0, 4))]
+        cols = [_rgb01(c) for c in LEAK_STYLES[style]]
+        light = np.zeros((sh, sw, 3), np.float32)
+        sz = size / 100
+        for i in range(5):
+            along = rng.random()                               # where along the edge
+            depth = rng.random() * 0.25 * sz                   # how far in from the edge
+            if sd == "Left":
+                bx, by = depth, along
+            elif sd == "Right":
+                bx, by = 1 - depth, along
+            elif sd == "Top":
+                bx, by = along, depth
+            else:
+                bx, by = along, 1 - depth
+            rx, ry = (0.15 + rng.random() * 0.35) * sz, (0.2 + rng.random() * 0.5) * sz
+            if sd in ("Top", "Bottom"):
+                rx, ry = ry, rx
+            blob = np.exp(-(((xs - bx) / rx) ** 2 + ((ys - by) / ry) ** 2))
+            light += blob[..., None] * cols[i % len(cols)] * (0.5 + 0.5 * rng.random())
+        # a gentle wash over the whole edge, plus a hot spot where the light came in
+        edge_d = {"Left": xs, "Right": 1 - xs, "Top": ys, "Bottom": 1 - ys}[sd]
+        light += np.exp(-edge_d / (0.15 * sz + 1e-3))[..., None] * cols[0] * 0.45
+        light = _upscale(light * (amount / 60) * 0.8, w, h)
+        return _screen(a, light)
+    return _rgb_image(fn)(pim)
+
+
 # --------------------------------------------------------------------------- registry
 # name: (function, parameter specs) — specs as in widgets.ParamSliders.
 EFFECTS = {
@@ -520,6 +785,27 @@ EFFECTS = {
     "Pointillism": (pointillism, [("size", "Dot size", 2, 40, 8, 1), ("coverage", "Coverage %", 50, 150, 100, 1),
                                   ("variation", "Color variation %", 0, 100, 30, 1),
                                   ("background", "Paper", "color", "#f6f1e7")]),
+    # Light and Glow
+    "Lens Flare": (lens_flare, [("center_x", "Light X %", 0, 100, 25, 1), ("center_y", "Light Y %", 0, 100, 25, 1),
+                                ("size", "Size %", 10, 300, 100, 1), ("brightness", "Brightness %", 0, 200, 80, 1),
+                                ("color", "Light color", "color", "#ffd8a0")]),
+    "Sun Rays / God Rays": (god_rays, [("center_x", "Source X %", -50, 150, 50, 1), ("center_y", "Source Y %", -50, 150, 10, 1),
+                                       ("length", "Length %", 5, 95, 60, 1), ("threshold", "Bright areas above %", 0, 100, 70, 1),
+                                       ("intensity", "Intensity %", 0, 200, 70, 1), ("color", "Light color", "color", "#fff0c8")]),
+    "Glow / Bloom": (glow_bloom, [("radius", "Radius %", 0.2, 20.0, 3.0, 0.1), ("threshold", "Threshold %", 0, 100, 50, 1),
+                                  ("intensity", "Intensity %", 0, 200, 60, 1)]),
+    "Neon Glow": (neon_glow, [("width", "Line width", 0.5, 10.0, 2.0, 0.5), ("glow", "Glow size %", 0.2, 10.0, 2.0, 0.1),
+                              ("darkness", "Darken picture %", 0, 100, 80, 1),
+                              ("mode", "Colors", "choice", NEON_COLORS, "Image colors"), ("color", "Color", "color", "#00f0ff")]),
+    "Spotlight": (spotlight, [("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 45, 1),
+                              ("size", "Size %", 5, 150, 40, 1), ("softness", "Softness %", 0, 100, 50, 1),
+                              ("darkness", "Darkness %", 0, 100, 75, 1), ("color", "Light color", "color", "#fff2d8")]),
+    "Glare Effect": (glare, [("threshold", "Highlights above %", 0, 100, 85, 1), ("length", "Ray length %", 1, 50, 10, 1),
+                             ("points", "Points", "choice", GLARE_POINTS, "4"), ("angle", "Angle °", 0, 180, 45, 1),
+                             ("intensity", "Intensity %", 0, 200, 60, 1)]),
+    "Light Leak": (light_leak, [("style", "Colors", "choice", list(LEAK_STYLES), "Warm"),
+                                ("side", "From", "choice", LEAK_SIDES, "Left"), ("amount", "Amount %", 0, 150, 60, 1),
+                                ("size", "Size %", 10, 150, 50, 1)]),
     # Older effects (until their groups replace them)
     "Pixelate": (io.pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (io.add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -531,4 +817,6 @@ EFFECTS = {
 EFFECT_GROUPS = {
     "Artistic / Painting": ["Oil Painting", "Watercolor", "Pencil Sketch", "Charcoal Drawing", "Pastel / Crayon",
                             "Ink Outline", "Comic / Cartoon", "Pop Art", "Pointillism"],
+    "Light and Glow": ["Lens Flare", "Sun Rays / God Rays", "Glow / Bloom", "Neon Glow", "Spotlight", "Glare Effect",
+                       "Light Leak"],
 }

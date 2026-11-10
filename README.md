@@ -42,6 +42,8 @@ Requires Python 3.10+.
 - **Effects**, in groups:
   - *Artistic / Painting*: oil painting, watercolor, pencil sketch, charcoal, pastel /
     crayon, ink outline, comic / cartoon, pop art, pointillism
+  - *Light and Glow*: lens flare, sun rays, glow / bloom, neon glow, spotlight, glare,
+    light leak
   - *Other*: pixelate, add noise, vignette
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer

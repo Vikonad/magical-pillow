@@ -581,6 +581,22 @@ Notes on the Artistic / Painting group:
   1-px edge over the dot under it (or the paper). Vectorized over strips of 128 rows;
   ~3.5 s on 12 MP, the slowest of the group, with Comic / Cartoon (~3 s, k-means + bilateral).
 
+Notes on the Light and Glow group:
+
+- Light is added with *screen* (`_screen`: 1 − (1 − a)(1 − light)), so it never clips
+  harshly. Positions are % of the area being changed (selection box or layer), sizes %
+  of its shorter side, so a setting looks the same on any image size.
+- Smooth layers (flare, rays, spot, leak) are computed on a smaller copy (`_work_size`,
+  long side 400–1600 px) and scaled up; big glows use `_soft_blur` (blur a smaller copy).
+  All 0.2–0.7 s on 12 MP, Neon Glow ~1.3 s.
+- Lens Flare: core, glow, 6 star rays, a horizontal streak, a rainbow ring and 7 ghost
+  discs on the line from the light through the center (fixed layout, no seed).
+- God Rays: bright areas (and the source point) zoom-blurred towards the source: 64
+  `warpAffine` copies of the mask, each pulled closer to the source, weaker further out.
+- Glare: highlights × "how much brighter than around them" (so a big sky doesn't become a
+  wall of rays), convolved with 2–4 fading lines through the center.
+- Light Leak: 5 random soft blobs plus an edge wash, from the seed.
+
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters
