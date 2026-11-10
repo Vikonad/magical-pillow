@@ -618,6 +618,97 @@ def sketch_edges(pim, width=8, darkness=2.0, color="Gray"):
     return run(pim)
 
 
+# --------------------------------------------------------------------------- noise
+# The random ones take `seed` (filled in by run_pil_op / the panel) so the same noise comes
+# back every time: the preview, the applied result and every undo replay all match.
+NOISE_COLORS = ["Color", "Monochrome"]
+
+
+def _noise_rgb(fn):
+    """Run fn(rgb: float32 H×W×3 in 0..1) -> rgb on the whole image (not in strips: the
+    noise must come from one random sequence); result clipped and rounded, alpha kept."""
+    def run(pim):
+        rgb, a = _split_alpha(pim)
+        out = fn(np.asarray(rgb).astype(np.float32) / 255)
+        im = Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGB")
+        im.putalpha(a)
+        return im
+    return run
+
+
+def _normal(rng, shape, mono):
+    """Standard normal noise; one value per pixel (copied to R, G, B) if mono."""
+    if mono:
+        return np.repeat(rng.standard_normal(shape[:2], dtype=np.float32)[..., None], 3, axis=-1)
+    return rng.standard_normal(shape, dtype=np.float32)
+
+
+def gaussian_noise(pim, amount=20, color="Color", seed=None):
+    """Add random noise with a bell-curve spread; `amount` is its standard deviation in
+    0..255 levels."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        return a + _normal(rng, a.shape, color == "Monochrome") * (amount / 255)
+    return _noise_rgb(fn)(pim)
+
+
+def salt_and_pepper(pim, amount=5, salt=50, color="Monochrome", seed=None):
+    """Set `amount` % of the pixels to pure white (salt) or black (pepper); `salt` is the
+    share of white ones. "Color" hits each channel separately (colored specks)."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        shape = a.shape[:2] + ((1,) if color == "Monochrome" else (3,))
+        r = rng.random(shape, dtype=np.float32)
+        p = amount / 100
+        out = a.copy()
+        hit_salt, hit_pepper = r < p * salt / 100, (r >= p * salt / 100) & (r < p)
+        out[np.broadcast_to(hit_salt, a.shape)] = 1
+        out[np.broadcast_to(hit_pepper, a.shape)] = 0
+        return out
+    return _noise_rgb(fn)(pim)
+
+
+def speckle_noise(pim, amount=20, color="Color", seed=None):
+    """Multiplicative noise: each pixel is scaled by (1 + noise), so bright areas get
+    grainier and black stays black (like radar or ultrasound speckle). `amount` = % spread."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        return a * (1 + _normal(rng, a.shape, color == "Monochrome") * (amount / 100))
+    return _noise_rgb(fn)(pim)
+
+
+def remove_noise(pim, strength=6, color_strength=10):
+    """OpenCV's non-local means denoising: each pixel is averaged with pixels whose
+    *surroundings* look alike, so texture and edges survive better than with a blur.
+    `strength` for brightness noise, `color_strength` for color blotches (0 = leave)."""
+    def fn(im):
+        cv2 = _cv()
+        bgr = np.ascontiguousarray(np.asarray(im)[..., ::-1])
+        out = cv2.fastNlMeansDenoisingColored(bgr, None, float(strength), float(color_strength), 7, 21)
+        return Image.fromarray(np.ascontiguousarray(out[..., ::-1]), "RGB")
+    return _rgb_only(fn)(pim)
+
+
+def film_grain(pim, amount=25, size=1.5, color="Monochrome", seed=None):
+    """Film-like grain: soft clumps of noise (`size` in px) that are strongest in the
+    midtones and fade out in deep shadows and bright highlights."""
+    def fn(a):
+        cv2 = _cv()
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        sh, sw = max(1, round(h / size)), max(1, round(w / size))
+        chans = 1 if color == "Monochrome" else 3
+        small = rng.standard_normal((sh, sw, chans), dtype=np.float32)
+        grain = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC).reshape(h, w, chans)
+        grain /= max(float(grain.std()), 1e-6)            # same strength at every size
+        if chans == 3:                                     # color grain: mostly brightness, a little hue
+            grain = 0.7 * grain.mean(axis=-1, keepdims=True) + 0.3 * grain
+        lum = _luma(a)[..., None]
+        mid = 4 * lum * (1 - lum)                          # 1 at middle gray, 0 at black/white
+        return a + grain * mid * (amount / 100) * 0.25
+    return _noise_rgb(fn)(pim)
+
+
 # --------------------------------------------------------------------------- color and tone
 def _rgb01(hex_color: str) -> np.ndarray:
     """"#rrggbb" -> float32 [r, g, b] in 0..1."""
@@ -867,6 +958,18 @@ FILTERS = {
                                           ("look", "Look", "choice", EDGE_LOOKS, "White on black")]),
     "Sketch Edges": (sketch_edges, [("width", "Line width", 1, 50, 8, 1), ("darkness", "Darkness", 0.5, 5.0, 2.0, 0.1),
                                     ("color", "Color", "choice", SKETCH_COLORS, "Gray")]),
+    # Noise Filters
+    "Gaussian Noise": (gaussian_noise, [("amount", "Amount", 1, 100, 20, 1),
+                                        ("color", "Noise", "choice", NOISE_COLORS, "Color")]),
+    "Salt-and-Pepper Noise": (salt_and_pepper, [("amount", "Amount %", 0.1, 50.0, 5.0, 0.1),
+                                                ("salt", "Salt (white) %", 0, 100, 50, 1),
+                                                ("color", "Noise", "choice", NOISE_COLORS, "Monochrome")]),
+    "Speckle Noise": (speckle_noise, [("amount", "Amount %", 1, 100, 20, 1),
+                                      ("color", "Noise", "choice", NOISE_COLORS, "Color")]),
+    "Remove Noise": (remove_noise, [("strength", "Strength", 1, 30, 6, 1),
+                                    ("color_strength", "Color strength", 0, 30, 10, 1)]),
+    "Grain Simulation": (film_grain, [("amount", "Amount", 1, 100, 25, 1), ("size", "Grain size", 1.0, 5.0, 1.5, 0.1),
+                                      ("color", "Grain", "choice", NOISE_COLORS, "Monochrome")]),
     "Smooth": (smooth, []),
     "Median Blur": (median_blur, [("size", "Size", 3, 31, 5, 2)]),
     "Bilateral Blur": (bilateral_blur, [("radius", "Radius", 1, 15, 5, 1), ("edges", "Edge keeping", 1, 150, 50, 1)]),
@@ -917,6 +1020,7 @@ FILTER_GROUPS = {
               "Box Blur"],
     "Sharpening": ["Sharpen", "Unsharp Mask", "High Pass", "Laplacian Sharpening", "Clarity Boost"],
     "Edge Detections": ["Sobel", "Scharr", "Canny", "Prewitt", "Roberts", "Laplacian of Gaussian", "Sketch Edges"],
+    "Noise Filters": ["Gaussian Noise", "Salt-and-Pepper Noise", "Speckle Noise", "Remove Noise", "Grain Simulation"],
 }
 
 EFFECTS = {

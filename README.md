@@ -27,7 +27,8 @@ Requires Python 3.10+.
   balance; color and tone filters like multitone, dithering, colorize, color replacement,
   color isolation and false color; Gaussian, median, bilateral, motion, lens, radial and
   box blur; sharpen, unsharp mask, high pass, Laplacian sharpening and clarity; Sobel,
-  Scharr, Canny, Prewitt, Roberts, Laplacian of Gaussian and sketch edges; …)
+  Scharr, Canny, Prewitt, Roberts, Laplacian of Gaussian and sketch edges; Gaussian,
+  salt-and-pepper and speckle noise, noise removal and film grain; …)
   and **effects** (pixelate,
   noise, vignette), sorted
   into groups, with sliders, reset and an optional live preview. They run in the

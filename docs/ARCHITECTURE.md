@@ -445,6 +445,20 @@ Notes on the Edge Detections:
 - The old Find Edges, Contour, Emboss (and Smooth) aren't in the user's list; they're in
   the "Other" group.
 
+Notes on the Noise Filters:
+
+- Gaussian, Salt-and-Pepper and Speckle Noise and Grain Simulation are random: they take
+  `seed` (see the rules above) and draw all their noise from one
+  `np.random.default_rng(seed)` over the whole image (`_noise_rgb`, not in strips), so
+  the same seed always gives the same pixels. "Monochrome" uses one value per pixel for
+  R, G and B.
+- Speckle is multiplicative (`a · (1 + noise)`): black stays black.
+- Grain Simulation draws noise at 1/size resolution and scales it up (soft clumps),
+  normalizes its strength so Grain size doesn't change how strong it looks, and weights
+  it by 4L(1 − L) (strongest in the midtones).
+- Remove Noise = `cv2.fastNlMeansDenoisingColored` (non-local means, 7×7 patches, 21×21
+  search). The slowest filter so far: ~2.6 s on 4000×3000, in the background.
+
 Notes on the Color and Tone filters:
 
 - Sepia Tone, Multitone and False Color Mapping all turn each pixel's brightness into an
