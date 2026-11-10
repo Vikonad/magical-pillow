@@ -413,6 +413,19 @@ Notes on the Blurs (OpenCV, imported on first use by `_cv()` so start-up stays f
   around the center, `cv2.warpAffine` each. The number of copies follows how far the
   farthest corner moves (about one per 1.5 px, 2–96).
 
+Notes on the Sharpening filters:
+
+- `_premul_rgb(fn)` gives `fn` premultiplied float RGB of the whole image and clamps the
+  result to 0..alpha, keeping alpha as it was. Sharpening premultiplied color means the
+  (color 0) transparent pixels don't cause dark halos around shapes.
+- High Pass = image − Gaussian blur. "High-pass layer" shows it on middle gray (the
+  classic filter, meant for an Overlay layer); "Sharpened image" does the Overlay blend
+  right away. Amount 0 changes nothing (Overlay with 50 % gray is a no-op).
+- Laplacian Sharpening is one 3×3 kernel: image − amount·Laplacian (4 or 8 neighbours).
+- Clarity Boost adds (brightness − big Gaussian blur of it) to all channels, weighted by
+  a midtone mask 1 − (2L − 1)², so shadows and highlights are protected.
+- Unsharp Mask is still Pillow's, now with its Threshold setting exposed.
+
 Notes on the Color and Tone filters:
 
 - Sepia Tone, Multitone and False Color Mapping all turn each pixel's brightness into an

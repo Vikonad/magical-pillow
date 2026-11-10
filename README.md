@@ -26,7 +26,8 @@ Requires Python 3.10+.
 - **Filters** (basic adjustments like brightness, gamma, color balance, exposure and white
   balance; color and tone filters like multitone, dithering, colorize, color replacement,
   color isolation and false color; Gaussian, median, bilateral, motion, lens, radial and
-  box blur; sharpen, edges, …) and **effects** (pixelate,
+  box blur; sharpen, unsharp mask, high pass, Laplacian sharpening and clarity; edges, …)
+  and **effects** (pixelate,
   noise, vignette), sorted
   into groups, with sliders, reset and an optional live preview. They run in the
   background, so the window stays smooth, and apply only to the selection if there is one

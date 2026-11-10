@@ -86,8 +86,11 @@ def sharpen(pim, amount=200):
     return _spatial(ImageFilter.Kernel((3, 3), weights, scale=1))(pim)
 
 
-def unsharp_mask(pim, radius=2, percent=150, threshold=3):
-    return _rgb_only(lambda im: im.filter(ImageFilter.UnsharpMask(radius, percent, threshold)))(pim)
+def unsharp_mask(pim, radius=2.0, percent=150, threshold=3):
+    """Classic unsharp mask: add back `percent` of (image − Gaussian blur of `radius`).
+    Differences smaller than `threshold` (0..255) are left alone, so flat areas and fine
+    noise don't get sharpened."""
+    return _rgb_only(lambda im: im.filter(ImageFilter.UnsharpMask(radius, int(percent), int(threshold))))(pim)
 
 
 def smooth(pim):
@@ -411,6 +414,83 @@ def radial_blur(pim, kind="Zoom", amount=20, center_x=50, center_y=50):
     return _premultiplied(fn)(pim)
 
 
+# --------------------------------------------------------------------------- sharpening
+def _premul_rgb(fn):
+    """Run fn(rgb: float32 H×W×3 premultiplied, 0..1) -> rgb on the whole image.
+
+    For sharpening: working on premultiplied color means transparent pixels (color 0)
+    don't create dark halos around shapes. The result is clamped to 0..alpha (a
+    premultiplied color can't be brighter than its alpha) and alpha itself is kept.
+    """
+    def run(pim):
+        arr = np.asarray(pim.convert("RGBA").convert("RGBa"))
+        rgb = arr[..., :3].astype(np.float32) / 255
+        alpha = arr[..., 3:4].astype(np.float32) / 255
+        out = np.clip(fn(rgb), 0, alpha)
+        res = np.empty_like(arr)
+        res[..., :3] = (out * 255 + 0.5).astype(np.uint8)
+        res[..., 3] = arr[..., 3]
+        return Image.fromarray(res, "RGBa").convert("RGBA")
+    return run
+
+
+def _gauss(a, sigma):
+    cv2 = _cv()
+    return cv2.GaussianBlur(a, (0, 0), float(sigma), borderType=cv2.BORDER_REPLICATE)
+
+
+HIGH_PASS_OUTPUTS = ["Sharpened image", "High-pass layer"]
+
+
+def high_pass(pim, radius=3.0, amount=100, output="Sharpened image"):
+    """Keep only the detail finer than `radius`: image − blurred image.
+
+    "High-pass layer" shows that detail on middle gray (like the classic High Pass filter,
+    to use as an Overlay layer). "Sharpened image" does that overlay straight away;
+    `amount` scales the detail.
+    """
+    k = amount / 100
+
+    def fn(a):
+        detail = (a - _gauss(a, radius)) * k
+        if output == "High-pass layer":
+            return 0.5 + detail
+        hp = np.clip(0.5 + detail, 0, 1)                   # Overlay blend of the layer on the image
+        return np.where(a < 0.5, 2 * a * hp, 1 - 2 * (1 - a) * (1 - hp))
+    return _premul_rgb(fn)(pim)
+
+
+def laplacian_sharpen(pim, amount=50, neighbours="4"):
+    """Subtract the Laplacian (how much a pixel differs from its neighbours): edges get
+    crisper. `neighbours` "4" uses up/down/left/right, "8" also the diagonals (stronger)."""
+    if neighbours == "8":
+        lap = np.array([[1, 1, 1], [1, -8, 1], [1, 1, 1]], np.float32)
+    else:
+        lap = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]], np.float32)
+    k = np.zeros((3, 3), np.float32)
+    k[1, 1] = 1
+    k -= lap * amount / 100                               # image − amount·Laplacian, as one kernel
+
+    def fn(a):
+        cv2 = _cv()
+        return cv2.filter2D(a, -1, k, borderType=cv2.BORDER_REPLICATE)
+    return _premul_rgb(fn)(pim)
+
+
+def clarity(pim, amount=40, radius=30):
+    """Local contrast in the midtones: boosts large soft details (radius 5..100 px) the
+    way "Clarity" sliders do in photo editors. Shadows and highlights are protected;
+    negative amounts soften instead."""
+    k = amount / 100
+
+    def fn(a):
+        lum = _luma(a)
+        detail = lum - _gauss(lum, radius)
+        mid = 1 - (2 * lum - 1) ** 2                      # 1 in the midtones, 0 at black/white
+        return a + (k * detail * mid)[..., None]
+    return _premul_rgb(fn)(pim)
+
+
 # --------------------------------------------------------------------------- color and tone
 def _rgb01(hex_color: str) -> np.ndarray:
     """"#rrggbb" -> float32 [r, g, b] in 0..1."""
@@ -636,8 +716,14 @@ FILTERS = {
     "Gaussian Blur": (gaussian_blur, [("radius", "Radius", 0.5, 50, 3, 0.5)]),
     "Box Blur": (box_blur, [("radius", "Radius", 1, 50, 3, 1)]),
     "Sharpen": (sharpen, [("amount", "Amount %", 100, 400, 200, 10)]),
-    "Unsharp Mask": (unsharp_mask, [("radius", "Radius", 1, 20, 2, 1),
-                                    ("percent", "Amount %", 10, 500, 150, 10)]),
+    "Unsharp Mask": (unsharp_mask, [("radius", "Radius", 0.5, 50, 2.0, 0.5),
+                                    ("percent", "Amount %", 10, 500, 150, 10),
+                                    ("threshold", "Threshold", 0, 255, 3, 1)]),
+    "High Pass": (high_pass, [("radius", "Radius", 0.5, 100, 3.0, 0.5), ("amount", "Amount %", 0, 300, 100, 5),
+                              ("output", "Output", "choice", HIGH_PASS_OUTPUTS, "Sharpened image")]),
+    "Laplacian Sharpening": (laplacian_sharpen, [("amount", "Amount %", 0, 300, 50, 5),
+                                                 ("neighbours", "Neighbours", "choice", ["4", "8"], "4")]),
+    "Clarity Boost": (clarity, [("amount", "Amount", -100, 100, 40, 1), ("radius", "Radius", 5, 100, 30, 1)]),
     "Smooth": (smooth, []),
     "Median Blur": (median_blur, [("size", "Size", 3, 31, 5, 2)]),
     "Bilateral Blur": (bilateral_blur, [("radius", "Radius", 1, 15, 5, 1), ("edges", "Edge keeping", 1, 150, 50, 1)]),
@@ -686,7 +772,7 @@ FILTER_GROUPS = {
                        "Color Isolation", "False Color Mapping"],
     "Blurs": ["Gaussian Blur", "Median Blur", "Bilateral Blur", "Motion Blur", "Lens Blur", "Radial Blur",
               "Box Blur"],
-    "Sharpening": ["Sharpen", "Unsharp Mask"],
+    "Sharpening": ["Sharpen", "Unsharp Mask", "High Pass", "Laplacian Sharpening", "Clarity Boost"],
     "Edges and Texture": ["Find Edges", "Contour", "Emboss"],
 }
 
