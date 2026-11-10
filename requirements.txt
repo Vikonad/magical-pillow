@@ -1,3 +1,4 @@
 PySide6>=6.5
 Pillow>=10.0
 numpy>=1.24
+opencv-python-headless>=4.8   # headless: no bundled Qt to clash with PySide6

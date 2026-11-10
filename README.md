@@ -1,6 +1,8 @@
 # Magical Pillow
 
-Yet another image editing software, written in Python with **PySide6** (Qt) and **Pillow**.
+Yet another image editing software, written in Python with **PySide6** (Qt), **Pillow**, numpy
+and OpenCV (`opencv-python-headless`: the headless build has no Qt of its own, which would
+clash with PySide6).
 
 ## Running
 
@@ -23,7 +25,8 @@ Requires Python 3.10+.
 - Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
 - **Filters** (basic adjustments like brightness, gamma, color balance, exposure and white
   balance; color and tone filters like multitone, dithering, colorize, color replacement,
-  color isolation and false color; blur, sharpen, edges, …) and **effects** (pixelate,
+  color isolation and false color; Gaussian, median, bilateral, motion, lens, radial and
+  box blur; sharpen, edges, …) and **effects** (pixelate,
   noise, vignette), sorted
   into groups, with sliders, reset and an optional live preview. They run in the
   background, so the window stays smooth, and apply only to the selection if there is one

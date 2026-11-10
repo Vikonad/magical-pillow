@@ -2,9 +2,9 @@
 
 Why threads work here: Pillow and numpy release Python's global lock (the GIL) while they
 crunch pixels, so a filter running on a worker thread doesn't stop the UI thread from
-painting and handling input. A few Pillow operations keep the lock the whole time
-(the median filter); those run in a separate *process* instead (`run_op`), so they can't
-freeze the UI either.
+painting and handling input. Operations that keep the lock the whole time (none
+at the moment, see PROCESS_OPS) run in a separate *process* instead (`run_op`), so they
+can't freeze the UI either.
 
 A `Lane` runs one job at a time on its own thread. The work function runs on that thread;
 the `done` / `failed` callbacks run back on the UI thread (through a queued Qt signal), so
@@ -102,9 +102,10 @@ class Lane(QObject):
 
 # ---------------------------------------------------------------------------- processes
 # Operations that hold the GIL for their whole run, so a thread would still freeze the UI.
-# Measured on a 4000×3000 image: median (size 9) blocks Python for ~1 s at a time;
-# every other filter/effect blocks it for under 30 ms.
-PROCESS_OPS = {imageops.median}
+# Empty for now: the only one was Pillow's median filter (~1 s stalls on 4000×3000),
+# which is now done with OpenCV (releases the GIL). Every filter/effect is measured to
+# block the UI thread for under ~30 ms; add any new offender here.
+PROCESS_OPS: set = set()
 
 _process_pool: ProcessPoolExecutor | None = None
 _process_lock = threading.Lock()

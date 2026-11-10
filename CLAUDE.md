@@ -23,14 +23,14 @@ keep it up to date when you change one. `README.md` has the feature list.
 ## Running and testing
 
 ```bash
-python main.py [files…]          # .venv/ exists; system python 3.14 also has the deps
+python main.py [files…]          # use .venv/ (has OpenCV; system python 3.14 doesn't)
 ```
 
 There is no test suite in the repo. Test with throwaway scripts in the scratchpad that
 drive the real classes, run headless:
 
 ```bash
-QT_QPA_PLATFORM=offscreen PYTHONPATH=. python /path/to/test.py
+QT_QPA_PLATFORM=offscreen PYTHONPATH=. .venv/bin/python /path/to/test.py
 ```
 
 - Create a `QApplication` first, then `MainWindow()`, `w.create_project(name, w, h,

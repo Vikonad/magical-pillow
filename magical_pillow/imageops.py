@@ -106,8 +106,6 @@ def contour(pim):
     return _rgb_only(lambda im: im.filter(ImageFilter.CONTOUR))(pim)
 
 
-def median(pim, size=3):
-    return _rgb_only(lambda im: im.filter(ImageFilter.MedianFilter(size)))(pim)
 
 
 def auto_contrast(pim):
@@ -297,6 +295,120 @@ def highlights(pim, amount=0):
         room = (1 - lum) if s > 0 else lum                  # brighten towards white, darken towards gray
         return a + (s * m * 0.5 * room)[..., None]
     return _rgb_float(fn)(pim)
+
+
+# --------------------------------------------------------------------------- blurs (OpenCV)
+# OpenCV runs these in C++ on several cores and releases the GIL, so they don't stall the
+# UI from a worker thread. It is imported on first use to keep app start-up fast.
+def _cv():
+    import cv2
+    return cv2
+
+
+def _premultiplied(fn):
+    """Run fn(arr: uint8 H×W×4 premultiplied RGBA) -> array of the same shape.
+
+    Blurs mix neighbouring pixels; doing that on premultiplied pixels stops transparent
+    areas (whose color is meaningless) from bleeding dark fringes into the edges.
+    """
+    def run(pim):
+        arr = np.asarray(pim.convert("RGBA").convert("RGBa"))
+        out = np.ascontiguousarray(fn(np.ascontiguousarray(arr)))
+        return Image.fromarray(out, "RGBa").convert("RGBA")
+    return run
+
+
+def _convolve(kernel):
+    """Premultiplied convolution with a float kernel that sums to 1 (OpenCV switches to
+    an FFT for big kernels by itself). Pixels past the edge repeat the edge pixel."""
+    k = (kernel / kernel.sum()).astype(np.float32)
+    return _premultiplied(lambda a: _cv().filter2D(a, -1, k, borderType=_cv().BORDER_REPLICATE))
+
+
+def median_blur(pim, size=5):
+    """Each pixel becomes the median of its size×size neighbourhood: removes specks and
+    noise while keeping edges sharper than a Gaussian blur."""
+    size = int(size) | 1                                  # must be odd
+    return _rgb_only(lambda im: Image.fromarray(_cv().medianBlur(np.asarray(im), size), "RGB"))(pim)
+
+
+def bilateral_blur(pim, radius=5, edges=50):
+    """Blur that keeps edges: neighbours only count if their color is close (within about
+    `edges`, 1..150). Good for smoothing skin or noise without losing outlines."""
+    d = 2 * int(radius) + 1
+
+    def fn(im):
+        return Image.fromarray(_cv().bilateralFilter(np.asarray(im), d, float(edges), radius / 2 + 0.5), "RGB")
+    return _rgb_only(fn)(pim)
+
+
+def motion_blur(pim, distance=20, angle=0):
+    """Smear along a straight line, like a moving camera: `distance` in pixels, `angle` in
+    degrees (0 = horizontal, 90 = vertical)."""
+    n = max(1, int(distance))
+    size = n + 2 + (n + 1) % 2                            # odd, with room for anti-aliasing
+    k = np.zeros((size * 4, size * 4), np.float32)        # drawn 4× larger, then shrunk: smooth line
+    c = size * 2
+    t = np.radians(angle)
+    dx, dy = np.cos(t) * n * 2, -np.sin(t) * n * 2        # minus: image y points down
+    _cv().line(k, (round((c - dx) * 16), round((c - dy) * 16)), (round((c + dx) * 16), round((c + dy) * 16)),
+               1.0, thickness=4, lineType=_cv().LINE_AA, shift=4)
+    k = _cv().resize(k, (size, size), interpolation=_cv().INTER_AREA)
+    return _convolve(k)(pim)
+
+
+def lens_blur(pim, radius=10, highlights=40):
+    """Out-of-focus blur with a round aperture: bright spots become discs ("bokeh") instead
+    of soft smudges. `highlights` (0..100 %) makes the bright parts bloom like a real lens:
+    the blur is done on a brightened copy, then brought back."""
+    r = max(1, int(radius))
+    size = 2 * r + 1
+    k = np.zeros((size * 4, size * 4), np.float32)
+    _cv().circle(k, (size * 2 * 16, size * 2 * 16), r * 4 * 16, 1.0, -1, _cv().LINE_AA, shift=4)
+    k = _cv().resize(k, (size, size), interpolation=_cv().INTER_AREA)
+    k = (k / k.sum()).astype(np.float32)
+    g = 1 + 2 * highlights / 100                          # 1 = plain; up to 3 = strong bloom
+
+    def fn(a):
+        cv2 = _cv()
+        f = (a.astype(np.float32) / 255) ** g             # premultiplied, so alpha is blurred too
+        out = cv2.filter2D(f, -1, k, borderType=cv2.BORDER_REPLICATE)
+        out = np.clip(out, 0, 1) ** (1 / g)
+        # The alpha channel must stay a plain blur (not gamma-curved), and color can't
+        # exceed alpha in premultiplied form.
+        alpha = cv2.filter2D(a[..., 3].astype(np.float32) / 255, -1, k, borderType=cv2.BORDER_REPLICATE)
+        out[..., 3] = np.clip(alpha, 0, 1)
+        out[..., :3] = np.minimum(out[..., :3], out[..., 3:4])
+        return (out * 255 + 0.5).astype(np.uint8)
+    return _premultiplied(fn)(pim)
+
+
+RADIAL_TYPES = ["Zoom", "Spin"]
+
+
+def radial_blur(pim, kind="Zoom", amount=20, center_x=50, center_y=50):
+    """Zoom: streaks pointing away from a center, like zooming during the exposure. Spin:
+    circular streaks around it. `amount` is % zoom or degrees of spin; the center is in %
+    of the area's width/height."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+        # How far the farthest corner moves decides the number of samples (enough that
+        # the copies blend into smooth streaks; capped to keep it fast).
+        far = max(np.hypot(x - cx, y - cy) for x in (0, w - 1) for y in (0, h - 1))
+        move = far * amount / 100 if kind == "Zoom" else far * np.radians(amount)
+        n = int(np.clip(move / 1.5, 2, 96))
+        acc = np.zeros(a.shape, np.float32)
+        for i in range(n):
+            t = i / (n - 1)
+            if kind == "Zoom":
+                m = cv2.getRotationMatrix2D((cx, cy), 0, 1 + amount / 100 * t)
+            else:
+                m = cv2.getRotationMatrix2D((cx, cy), amount * (t - 0.5), 1)
+            acc += cv2.warpAffine(a, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        return (acc / n + 0.5).astype(np.uint8)
+    return _premultiplied(fn)(pim)
 
 
 # --------------------------------------------------------------------------- color and tone
@@ -527,7 +639,14 @@ FILTERS = {
     "Unsharp Mask": (unsharp_mask, [("radius", "Radius", 1, 20, 2, 1),
                                     ("percent", "Amount %", 10, 500, 150, 10)]),
     "Smooth": (smooth, []),
-    "Median (Denoise)": (median, [("size", "Size", 3, 9, 3, 2)]),
+    "Median Blur": (median_blur, [("size", "Size", 3, 31, 5, 2)]),
+    "Bilateral Blur": (bilateral_blur, [("radius", "Radius", 1, 15, 5, 1), ("edges", "Edge keeping", 1, 150, 50, 1)]),
+    "Motion Blur": (motion_blur, [("distance", "Distance", 1, 200, 20, 1), ("angle", "Angle °", -180, 180, 0, 1)]),
+    "Lens Blur": (lens_blur, [("radius", "Radius", 1, 100, 10, 1), ("highlights", "Highlights %", 0, 100, 40, 1)]),
+    "Radial Blur": (radial_blur, [("kind", "Type", "choice", RADIAL_TYPES, "Zoom"),
+                                  ("amount", "Amount", 1, 100, 20, 1),
+                                  ("center_x", "Center X %", 0, 100, 50, 1),
+                                  ("center_y", "Center Y %", 0, 100, 50, 1)]),
     "Find Edges": (find_edges, []),
     "Emboss": (emboss, []),
     "Contour": (contour, []),
@@ -565,7 +684,9 @@ FILTER_GROUPS = {
     "Color and Tone": ["Grayscale", "Sepia", "Sepia Tone", "Multitone", "Invert Colors", "Solarize",
                        "Posterize", "Threshold", "Dithering", "Colorize", "Color Replacement",
                        "Color Isolation", "False Color Mapping"],
-    "Blur and Sharpen": ["Gaussian Blur", "Box Blur", "Smooth", "Median (Denoise)", "Sharpen", "Unsharp Mask"],
+    "Blurs": ["Gaussian Blur", "Median Blur", "Bilateral Blur", "Motion Blur", "Lens Blur", "Radial Blur",
+              "Box Blur"],
+    "Sharpening": ["Sharpen", "Unsharp Mask"],
     "Edges and Texture": ["Find Edges", "Contour", "Emboss"],
 }
 

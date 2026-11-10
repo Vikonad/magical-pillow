@@ -34,7 +34,7 @@ The app follows a simple **model / view** split:
   font…)      │        └── call MainWindow / Document methods ─────────────▲      │
               └───────────────────────────────────────────────────────────┼──────┘
                                                                           │
-                                       imageops.py (Pillow + numpy) ──────┘
+                                       imageops.py (Pillow, numpy, OpenCV) ┘
 ```
 
 - **`Document`** is the *model*: the image size, a list of layers (each a `QImage`),
@@ -363,7 +363,7 @@ Panels both *write* to `ToolState` (user edits a widget) and *read* from it (`sy
 
 ## 7. Image processing (`imageops.py`)
 
-Qt is great at drawing; Pillow/numpy are great at pixel math. `imageops` bridges them:
+Qt is great at drawing; Pillow, numpy and OpenCV are great at pixel math. `imageops` bridges them:
 
 ```python
 pil = qimage_to_pil(qimage)   # → Pillow "RGBA"
@@ -394,6 +394,24 @@ Some notes on the Basic Adjustments:
 - Highlights Adjustment only affects pixels brighter than ~45 % (smoothstep mask).
 - Sharpen's Amount is one 3×3 kernel (`soft + f·(image − soft)`), not `Image.blend`:
   Pillow runs kernels without holding the GIL, `blend` stalled the UI for ~0.4 s.
+
+Notes on the Blurs (OpenCV, imported on first use by `_cv()` so start-up stays fast):
+
+- `_premultiplied(fn)` gives `fn` the pixels as premultiplied RGBA (uint8 H×W×4), like
+  `_spatial` does for Pillow filters, so transparent areas don't bleed dark edges.
+  `_convolve(kernel)` = `filter2D` with a normalized float kernel (OpenCV switches to an
+  FFT for big kernels) and edge pixels repeated past the border.
+- Median Blur = `cv2.medianBlur` (replaced Pillow's, which held the GIL; sizes up to 31).
+  Bilateral Blur = `cv2.bilateralFilter` on RGB; "Edge keeping" is its color sigma, so
+  differences bigger than that are treated as edges and kept.
+- Motion Blur and Lens Blur draw their kernel (a line / a filled circle) 4× larger with
+  anti-aliasing and shrink it, so short lines and small discs are smooth.
+- Lens Blur's "Highlights" blurs a gamma-brightened copy (power up to 3) and brings it
+  back, so bright spots spread into bright discs (bokeh). Alpha is blurred separately
+  without the curve, and color is clamped to alpha (premultiplied rule).
+- Radial Blur averages copies of the area that are zoomed (Zoom) or rotated (Spin)
+  around the center, `cv2.warpAffine` each. The number of copies follows how far the
+  farthest corner moves (about one per 1.5 px, 2–96).
 
 Notes on the Color and Tone filters:
 
@@ -451,11 +469,12 @@ Filters, effects and their previews run off the UI thread, so the
 window keeps painting and reacting while they work (a small animated bar in the status
 bar shows that something is running).
 
-- **Threads are enough for almost everything.** Pillow and numpy release Python's global
-  lock (GIL) while they crunch pixels. Measured on 4000×3000: with a filter running on a
-  thread, the UI thread is never blocked for more than ~30 ms.
-- **Except the median filter**, which holds the GIL for its whole run (~1 s stalls even on
-  a thread). Functions in `jobs.PROCESS_OPS` are sent to a child process instead
+- **Threads are enough.** Pillow, numpy and OpenCV release Python's global lock (GIL)
+  while they crunch pixels. Measured on 4000×3000: with any filter running on a thread,
+  the UI thread is never blocked for more than ~30 ms.
+- **Unless an operation holds the GIL.** Pillow's median filter did (~1 s stalls even on
+  a thread) until it was replaced by OpenCV's; `Image.blend` does too (Sharpen avoids it).
+  Functions in `jobs.PROCESS_OPS` (empty right now) are sent to a child process instead
   (`ProcessPoolExecutor` with "spawn": forking a process with Qt threads is unsafe, and
   "forkserver" helpers outlived the app when it was killed). Each helper runs a small
   thread that quits it when the app's process is gone (`_watch_parent`), and a normal quit
