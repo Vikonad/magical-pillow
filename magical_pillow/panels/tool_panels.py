@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBo
                                QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
-from .. import imageops, jobs
+from .. import effects, imageops, jobs
 from ..tools import CAP_STYLES, JOIN_STYLES, PEN_STYLES, TOOLS
 from ..widgets import ColorButton, ParamSliders
 
@@ -427,7 +427,7 @@ class FiltersPanel(_OpListPanel):
 
 class EffectsPanel(_OpListPanel):
     def __init__(self, win, parent=None):
-        super().__init__(imageops.EFFECTS, imageops.EFFECT_GROUPS, win, parent)
+        super().__init__(effects.EFFECTS, effects.EFFECT_GROUPS, win, parent)
 
 
 # ---------------------------------------------------------------------------- Transformations

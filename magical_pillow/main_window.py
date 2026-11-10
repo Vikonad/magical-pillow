@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, Q
                                QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
-from . import imageops, jobs
+from . import effects, imageops, jobs
 from .canvas import CanvasView
 from .dialogs import NewProjectDialog, ResizeDialog
 from .document import Document, Layer, new_image
@@ -395,12 +395,11 @@ class MainWindow(QMainWindow):
                 self._doc_actions.append(act)
         fm.addSeparator()
         em = fm.addMenu("&Effects")
-        for i, names in enumerate(imageops.grouped(imageops.EFFECTS, imageops.EFFECT_GROUPS).values()):
-            if i:
-                em.addSeparator()
+        for group, names in imageops.grouped(effects.EFFECTS, effects.EFFECT_GROUPS).items():
+            sub = em.addMenu(group)
             for name in names:
-                fn, specs = imageops.EFFECTS[name]
-                act = em.addAction(name + ("…" if specs else ""))
+                fn, specs = effects.EFFECTS[name]
+                act = sub.addAction(name + ("…" if specs else ""))
                 act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
                 self._doc_actions.append(act)
         menu("&Tools", [f"tool_{t}" for t in TOOLS] + [None, "swap_colors", "brush_smaller", "brush_bigger"])
@@ -936,7 +935,7 @@ class MainWindow(QMainWindow):
         if not specs:
             self.run_pil_op(fn, name, {})
         else:
-            panel_name = "Effects" if name in imageops.EFFECTS else "Filters"
+            panel_name = "Effects" if name in effects.EFFECTS else "Filters"
             self.open_panel(panel_name)
             self.panels[panel_name].select(name)
 

@@ -39,7 +39,10 @@ Requires Python 3.10+.
   - *Artistic Color*: vintage, warm, cold, photo looks, cinematic teal-orange,
     cross-processing
   - *Other*: smooth, find edges, emboss, contour
-- **Effects**: pixelate, add noise, vignette
+- **Effects**, in groups:
+  - *Artistic / Painting*: oil painting, watercolor, pencil sketch, charcoal, pastel /
+    crayon, ink outline, comic / cartoon, pop art, pointillism
+  - *Other*: pixelate, add noise, vignette
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer
 - **Branches**: keep variations of a design in one project file, e.g. an Instagram post plus

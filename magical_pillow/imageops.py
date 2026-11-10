@@ -1329,7 +1329,7 @@ FILTERS = {
 }
 
 # How the Filters / Effects panels and the Filters menu group the operations above.
-# Every name in FILTERS / EFFECTS should appear in at least one group; anything left out
+# Every name in FILTERS should appear in at least one group; anything left out
 # still shows up, in an "Other" group at the end.
 # A name may be in more than one group (Quick Adjustments repeats a few common ones).
 FILTER_GROUPS = {
@@ -1349,18 +1349,6 @@ FILTER_GROUPS = {
     "Artistic Color Filters": ["Vintage Tone", "Warm Tone", "Cold Tone", "Photo Looks", "Cinematic Teal-Orange",
                                "Cross-Processing"],
 }
-
-EFFECTS = {
-    "Pixelate": (pixelate, [("block", "Block size", 2, 128, 8, 1)]),
-    "Add Noise": (add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
-    "Vignette": (vignette, [("strength", "Strength", 0.1, 1.0, 0.6, 0.05)]),
-}
-
-EFFECT_GROUPS = {
-    "Stylize": ["Pixelate"],
-    "Light and Noise": ["Vignette", "Add Noise"],
-}
-
 
 def grouped(registry: dict, groups: dict) -> dict:
     """{group name: [operation names]} covering every operation in `registry`, in order."""

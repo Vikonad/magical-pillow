@@ -73,7 +73,8 @@ magical_pillow/
 ├── cursors.py              custom mouse cursors drawn in code (the paint-brush cursor)
 ├── strokes.py              how brush/eraser/line/rect/ellipse strokes are drawn (shared by canvas + undo)
 ├── tools.py                ToolState + the tool list + pen style tables
-├── imageops.py             QImage <-> Pillow conversion, filters, effects, flood fill
+├── imageops.py             QImage <-> Pillow conversion, filters, flood fill
+├── effects.py              effects (oil paint, watercolor, …), built on imageops' helpers
 ├── jobs.py                 background threads/processes for filters and previews
 ├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog
 ├── widgets.py              ColorButton, ParamSliders (auto-built slider + spin box rows)
@@ -89,7 +90,7 @@ magical_pillow/
 Dependency direction (arrows = "imports"):
 
 ```
-app ─► main_window ─► canvas ─► document ─► imageops
+app ─► main_window ─► canvas ─► document ─► imageops ◄─ effects
                   ├─► project ───────┤
                   ├─► dialogs        ▲
                   ├─► panels/* ──────┘ (panels import imageops/tools/widgets, never main_window)
@@ -517,7 +518,7 @@ Every operation is registered in one of two dicts:
 
 ```python
 FILTERS = { "Gaussian Blur": (gaussian_blur, [("radius", "Radius", 0.5, 50, 3, 0.5)]), ... }
-EFFECTS = { "Pixelate":      (pixelate,      [("block",  "Block size", 2, 128, 8, 1)]), ... }
+EFFECTS = { "Oil Painting":  (oil_painting,  [("size",   "Brush size", 1, 15, 6, 1)]), ... }   # effects.py
 #           menu/button name   function       parameters: (kwarg, label, min, max, default, step)
 ```
 
@@ -539,6 +540,46 @@ generated from these dicts. `FILTER_GROUPS` / `EFFECT_GROUPS` sort the names int
 puts any name that isn't in a group into "Other", so a new filter never goes missing. A
 name may be in more than one group: "Quick Adjustments" (first) repeats a few common
 one-click filters.
+
+### Effects (`effects.py`)
+
+`EFFECTS` and `EFFECT_GROUPS` live in their own module (imageops was getting long); it
+imports imageops' helpers, never the other way round. The Effects panel and the
+Filters ▸ Effects menu (one submenu per group) are built from them exactly like filters.
+Pixelate, Add Noise and Vignette (older effects, functions still in imageops) sit in
+"Other" until their groups replace them.
+
+Effects work on the whole image at once (`_rgb_image`: float RGB 0..1; `_rgb8`: uint8),
+not in strips, because they look far around each pixel. Alpha is kept. Shared helpers:
+
+- `_noise_field`, `_paper`, `_streaks`: random textures (soft blobs, paper tooth,
+  strokes along an angle) from the effect's `seed`, always drawn in the same order.
+- `_sketch_lines` (color dodge: gray / blurred gray), `_ink` (difference of Gaussians,
+  "XDoG"), `_smooth_colors` (a few bilateral passes), `_kmeans_palette` +
+  `_nearest_color` (a few colors that fit the picture; fixed sample and start, so
+  always the same), `_halftone` (printed dot screen at an angle).
+
+Notes on the Artistic / Painting group:
+
+- Oil Painting is "oilify": each pixel takes the most common of `levels` brightness
+  steps in its brush window, and the mean color of those pixels. Done with OpenCV box
+  filters, one per level, in two passes (counts, then colors only where that level
+  won); 16-bit sums up to radius 7. ~1 s on 12 MP. Texture = soft relief from the
+  smoothed result.
+- Watercolor: washes smoothed at a smaller scale, wobbled with smooth noise
+  (`cv2.remap`), lightened, then darkened/lightened by a pigment density
+  `C' = C − (C − C²)(d − 1)` (Bousseau et al.) for edge rims, paper granulation and blotches.
+- Pencil Sketch / Charcoal: color-dodge lines plus hatching or smudged tone; charcoal
+  only "sticks" to the raised parts of the paper texture.
+- Pastel / Crayon: smoothed colors laid down where pressure (darker = harder) plus paper
+  grain beats a threshold; strokes shade the color along the stroke angle.
+- Pop Art "Bold colors" posterizes brightness into palette colors, a different palette per
+  copy in the grid (the grid also tiles the alpha). "Comic dots" prints each channel as a
+  halftone at its own angle, with ink lines.
+- Pointillism: one dot per cell of a jittered grid (spacing ≈ the radius, so they
+  overlap); each pixel shows the dot with the highest random priority, blended at its
+  1-px edge over the dot under it (or the paper). Vectorized over strips of 128 rows;
+  ~3.5 s on 12 MP, the slowest of the group, with Comic / Cartoon (~3 s, k-means + bilateral).
 
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
@@ -785,7 +826,7 @@ every open/close cycle.
 
 ## 12. Recipes: how to add things
 
-**A new filter or effect** — write a function in `imageops.py` taking a Pillow image
+**A new filter or effect** — write a function in `imageops.py` (an effect: in `effects.py`, registered in `EFFECTS` / `EFFECT_GROUPS`) taking a Pillow image
 (plus keyword parameters) and returning a Pillow RGBA image, then register it:
 
 ```python
