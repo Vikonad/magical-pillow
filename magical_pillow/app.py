@@ -7,6 +7,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from . import jobs
 from .main_window import MainWindow
 
 
@@ -81,6 +82,7 @@ class WelcomeWindow(QWidget):
 def main(argv=None) -> int:
     argv = sys.argv if argv is None else argv
     app = QApplication(argv)
+    app.aboutToQuit.connect(jobs.shutdown_processes)   # stop filter helper processes
     app.setApplicationName("Magical Pillow")
     app.setOrganizationName("Vikonad")
     app.setDesktopFileName("magical-pillow")

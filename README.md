@@ -21,8 +21,9 @@ Requires Python 3.10+.
 - **Layers**: add, delete, duplicate, reorder, rename, hide, opacity, merge down, flatten
 - **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, pan
 - Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
-- **Filters** (blur, sharpen, edges, emboss, …), **effects** (pixelate, noise, vignette, …) and
-  **color adjustment** with live preview — all restricted to the selection if there is one
+- **Filters** (blur, sharpen, edges, emboss, …) and **effects** (pixelate, noise, vignette, …),
+  sorted into groups, with sliders and an optional live preview; **color adjustment** with live preview
+  (filters and previews run in the background, so the window stays smooth while they work) — all restricted to the selection if there is one
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer
 - **Branches**: keep variations of a design in one project file, e.g. an Instagram post plus

@@ -1,15 +1,20 @@
 """Panels shown in the lower half of the left "Tools" dock."""
 from __future__ import annotations
 
+import functools
+import inspect
+import random
+
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget)
+                               QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget, QToolButton,
+                               QVBoxLayout, QWidget)
 
-from .. import imageops
+from .. import imageops, jobs
 from ..tools import CAP_STYLES, JOIN_STYLES, PEN_STYLES, TOOLS
-from ..widgets import ColorButton, ParamForm
+from ..widgets import ColorButton, ParamSliders
 
 
 def _title(text: str) -> QLabel:
@@ -170,40 +175,239 @@ class DrawingPanel(_Panel):
 
 
 # ---------------------------------------------------------------------------- Filters / Effects
-class _OpListPanel(_Panel):
-    """A list of image operations, each with optional parameters and an Apply button."""
+def _compose(base: QImage, rect, region: QImage) -> QImage:
+    """`base` with `region` pasted at `rect` (safe to call on a worker thread)."""
+    img = QImage(base)
+    p = QPainter(img)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    p.drawImage(rect.topLeft(), region)
+    p.end()
+    return img
 
-    def __init__(self, title, registry, win, parent=None):
-        super().__init__(title, win, parent)
-        note = QLabel("Applies to the active layer (inside the selection, if any).")
-        note.setWordWrap(True)
-        note.setEnabled(False)
-        self.body.addWidget(note)
-        for name, (fn, specs) in registry.items():
-            if specs:
-                box = QGroupBox(name)
-                lay = QVBoxLayout(box)
-                form = ParamForm(specs)
-                lay.addWidget(form)
-                btn = QPushButton("Apply")
-                btn.clicked.connect(lambda _=False, n=name, f=fn, fm=form: win.run_pil_op(f, n, fm.values()))
-                lay.addWidget(btn)
-                self.body.addWidget(box)
-            else:
+
+class _LayerPreview:
+    """A live preview of an operation on the active layer, computed in the background.
+
+    `request(doc, op)` runs `op(region) -> QImage` on the window's preview lane (a worker
+    thread, see jobs.py) and, when it's done, shows the active layer with the result via
+    `doc.set_preview` (which only changes what the canvas shows, never the layer).
+    A result is dropped if a newer request or `clear()` came after it, or if the layer's
+    pixels changed meanwhile. `doc.preview` is shared by the Filters, Effects and Colors
+    panels, so `clear()` only removes a preview this object made.
+    """
+
+    def __init__(self, win):
+        self.win = win
+        self._gen = 0          # bumped by every request/clear; older results are ignored
+        self._shown_on = None  # the document showing our preview, if any
+
+    def request(self, doc, op):
+        self._gen += 1
+        gen, index, rect = self._gen, doc.active, doc.work_rect()
+        base = QImage(doc.layers[index].image)   # shares pixels: free
+
+        def work():                              # worker thread
+            return _compose(base, rect, op(base.copy(rect)))
+
+        def done(img):                           # UI thread
+            if gen != self._gen or doc.disposed or index >= len(doc.layers):
+                return
+            if doc.layers[index].image.cacheKey() != base.cacheKey():
+                return   # the layer changed; a new request is on its way
+            doc.set_preview(index, img)
+            self._shown_on = doc
+
+        self.win.preview_lane.submit(work, done)
+
+    def drop_pending(self):
+        """Ignore results still being computed, but keep the preview that is shown."""
+        self._gen += 1
+
+    def clear(self):
+        self._gen += 1
+        doc, self._shown_on = self._shown_on, None
+        if doc is not None and not doc.disposed and doc.preview is not None:
+            doc.set_preview(None)
+
+
+class _OpListPanel(QWidget):
+    """Image operations sorted into groups of same-size buttons.
+
+    Clicking a button selects that operation; its settings (sliders), a Preview check
+    box and an Apply button then appear in a fixed area at the top, so they stay in view
+    while the list below scrolls. Nothing changes the image until Apply.
+    """
+
+    def __init__(self, registry, groups, win, parent=None):
+        super().__init__(parent)
+        self.win = win
+        self.registry = registry
+        self.doc = None
+        self.current: str | None = None
+        self.forms: dict[str, ParamSliders] = {}   # made on first selection, so values are kept
+        self.seeds: dict[str, int] = {}            # so the preview and Apply give the same noise
+        self.preview = _LayerPreview(win)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # --- settings area (top, doesn't scroll)
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(8, 8, 8, 8)
+        self.hint = QLabel("Pick one below to see its settings.")
+        self.hint.setWordWrap(True)
+        self.hint.setEnabled(False)
+        tl.addWidget(self.hint)
+        self.settings = QWidget()
+        sl = QVBoxLayout(self.settings)
+        sl.setContentsMargins(0, 0, 0, 0)
+        self.name_label = _title("")
+        sl.addWidget(self.name_label)
+        self.form_stack = QStackedWidget()
+        sl.addWidget(self.form_stack)
+        self.no_settings = QLabel("No settings.")
+        self.no_settings.setEnabled(False)
+        self.form_stack.addWidget(self.no_settings)
+        row = QHBoxLayout()
+        self.preview_box = QCheckBox("Preview")
+        self.preview_box.setToolTip("Show the result on the canvas before applying it")
+        self.preview_box.toggled.connect(self._schedule_preview)
+        apply_btn = QPushButton("Apply")
+        apply_btn.setToolTip("Apply to the active layer (inside the selection, if any)")
+        apply_btn.clicked.connect(self.apply)
+        row.addWidget(self.preview_box)
+        row.addWidget(apply_btn, 1)
+        sl.addLayout(row)
+        self.settings.hide()
+        tl.addWidget(self.settings)
+        outer.addWidget(top)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        outer.addWidget(line)
+
+        # --- the list of operations (scrolls)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        body = QVBoxLayout(inner)
+        body.setContentsMargins(6, 6, 6, 6)
+        self.buttons: dict[str, QPushButton] = {}
+        self.button_group = QButtonGroup(self)   # exclusive: one operation selected at a time
+        for group, names in imageops.grouped(registry, groups).items():
+            box = QGroupBox(group)
+            bl = QVBoxLayout(box)
+            bl.setSpacing(4)
+            for name in names:
                 btn = QPushButton(name)
-                btn.clicked.connect(lambda _=False, n=name, f=fn: win.run_pil_op(f, n, {}))
-                self.body.addWidget(btn)
-        self.finish()
+                btn.setCheckable(True)
+                btn.clicked.connect(self._button_clicked)
+                self.button_group.addButton(btn)
+                bl.addWidget(btn)
+                self.buttons[name] = btn
+            body.addWidget(box)
+        body.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+
+        self._timer = QTimer(self, singleShot=True, interval=150, timeout=self._update_preview)
+        win.document_changed.connect(self.set_document)
+        self.set_document(win.doc)
+
+    # ------------------------------------------------------------------ selection
+    def _button_clicked(self):
+        self.select(next(n for n, b in self.buttons.items() if b is self.sender()))
+
+    def select(self, name: str):
+        """Show the settings of operation `name` (also used by the Filters menu)."""
+        self.current = name
+        self.buttons[name].setChecked(True)
+        specs = self.registry[name][1]
+        if specs and name not in self.forms:
+            form = ParamSliders(specs)
+            form.changed.connect(self._schedule_preview)
+            self.forms[name] = form
+            self.form_stack.addWidget(form)
+        self.form_stack.setCurrentWidget(self.forms.get(name, self.no_settings))
+        self.name_label.setText(name)
+        self.hint.hide()
+        self.settings.show()
+        self._schedule_preview()
+
+    def params(self) -> dict:
+        fn, _specs = self.registry[self.current]
+        params = self.forms[self.current].values() if self.current in self.forms else {}
+        if "seed" in inspect.signature(fn).parameters:
+            params["seed"] = self.seeds.setdefault(self.current, random.getrandbits(32))
+        return params
+
+    def apply(self):
+        if self.current is None or self.win.doc is None:
+            return
+        self._timer.stop()
+        params = self.params()
+        self.win.run_pil_op(self.registry[self.current][0], self.current, params)
+        self.seeds.pop(self.current, None)   # new noise next time, like running it again
+        # The undo stack changed, so the preview (if on) is recomputed from the new pixels.
+
+    # ------------------------------------------------------------------ preview
+    def set_document(self, doc):
+        """Follow the current branch: clear our preview on the old one, watch the new one."""
+        if self.doc is not None:
+            self._clear_preview()
+            for sig in (self.doc.layers_changed, self.doc.selection_changed, self.doc.undo_stack.indexChanged):
+                try:
+                    sig.disconnect(self._schedule_preview)
+                except (RuntimeError, TypeError):
+                    pass
+        self.doc = doc
+        if doc is not None:
+            # Anything that changes the active layer's pixels goes through the undo stack,
+            # so these three cover edits, undo/redo, a new active layer and a new selection.
+            for sig in (doc.layers_changed, doc.selection_changed, doc.undo_stack.indexChanged):
+                sig.connect(self._schedule_preview)
+            self._schedule_preview()
+
+    def _schedule_preview(self, *_):
+        if self.preview_box.isChecked() and self.current is not None and self.isVisible():
+            self._timer.start()   # debounced: a slider drag doesn't start a job on every step
+        else:
+            self._timer.stop()
+            self._clear_preview()
+
+    def _update_preview(self):
+        doc = self.doc
+        if doc is None or self.current is None or not self.preview_box.isChecked():
+            return
+        fn = self.registry[self.current][0]
+        # Same function and settings as Apply (jobs.run_op), so the preview is exact.
+        self.preview.request(doc, functools.partial(jobs.run_op, fn, params=self.params()))
+
+    def _clear_preview(self):
+        self.preview.clear()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._schedule_preview()
+
+    def hideEvent(self, e):
+        # Closing the panel or switching to another tab drops the preview.
+        self._timer.stop()
+        self._clear_preview()
+        super().hideEvent(e)
 
 
 class FiltersPanel(_OpListPanel):
     def __init__(self, win, parent=None):
-        super().__init__("Filters", imageops.FILTERS, win, parent)
+        super().__init__(imageops.FILTERS, imageops.FILTER_GROUPS, win, parent)
 
 
 class EffectsPanel(_OpListPanel):
     def __init__(self, win, parent=None):
-        super().__init__("Effects", imageops.EFFECTS, win, parent)
+        super().__init__(imageops.EFFECTS, imageops.EFFECT_GROUPS, win, parent)
 
 
 # ---------------------------------------------------------------------------- Colors Manipulation
@@ -257,6 +461,7 @@ class ColorsPanel(_Panel):
         self.finish()
 
         self._timer = QTimer(self, singleShot=True, interval=80, timeout=self._update_preview)
+        self.preview = _LayerPreview(win)
         self._update_labels()
         win.document_changed.connect(self.reset)
 
@@ -281,17 +486,9 @@ class ColorsPanel(_Panel):
         if doc is None:
             return
         if self.is_default():
-            doc.set_preview(None)
+            self.preview.clear()
             return
-        rect = doc.work_rect()
-        layer_img = doc.active_layer.image
-        region = imageops.pil_to_qimage(imageops.adjust(imageops.qimage_to_pil(layer_img.copy(rect)), **self.params()))
-        img = QImage(layer_img)
-        p = QPainter(img)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.drawImage(rect.topLeft(), region)
-        p.end()
-        doc.set_preview(doc.active, img)
+        self.preview.request(doc, functools.partial(jobs.run_op, imageops.adjust, params=self.params()))
 
     def apply(self):
         if self.win.doc is None or self.is_default():
@@ -299,17 +496,21 @@ class ColorsPanel(_Panel):
         params = self.params()
         self._timer.stop()
         self.win.run_pil_op(imageops.adjust, "Adjust colors", params)
-        self.reset()
+        # Leave the preview on screen until the result arrives (it's computed in the
+        # background); adding the undo step replaces it. Only stop results still on the way.
+        self.preview.drop_pending()
+        self._reset_sliders()
 
     def reset(self, *_):
+        self._reset_sliders()
+        self.preview.clear()
+
+    def _reset_sliders(self):
         self._timer.stop()
         for key, _, _, _, default in self.SLIDERS:
             with QSignalBlocker(self.sliders[key]):
                 self.sliders[key].setValue(default)
         self._update_labels()
-        doc = self.win.doc
-        if doc is not None and doc.preview is not None:
-            doc.set_preview(None)
 
     def hideEvent(self, e):
         self.reset()

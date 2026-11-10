@@ -74,8 +74,9 @@ magical_pillow/
 ├── strokes.py              how brush/eraser/line/rect/ellipse strokes are drawn (shared by canvas + undo)
 ├── tools.py                ToolState + the tool list + pen style tables
 ├── imageops.py             QImage <-> Pillow conversion, filters, effects, flood fill
+├── jobs.py                 background threads/processes for filters and previews
 ├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog
-├── widgets.py              ColorButton, ParamForm (auto-built spin boxes)
+├── widgets.py              ColorButton, ParamSliders (auto-built slider + spin box rows)
 └── panels/
     ├── tool_panels.py      left dock panels: Drawing, Filters, Effects, Colors,
     │                       Transformations, Utility, placeholders
@@ -384,13 +385,58 @@ EFFECTS = { "Pixelate":      (pixelate,      [("block",  "Block size", 2, 128, 8
 #           menu/button name   function       parameters: (kwarg, label, min, max, default, step)
 ```
 
-The Filters menu, the Filters/Effects panels and their parameter spin boxes are all
-generated from these dicts. They're applied via `MainWindow.run_pil_op(fn, name, params)`,
-which wraps the function with the QImage↔Pillow conversion and calls
-`doc.apply_to_layer` (so: undoable, selection-aware, and with a wait cursor). The undo
-history re-runs filters when it rebuilds a state, so a filter must be deterministic: if it
-uses randomness, give it a `seed=None` parameter (like `add_noise`) and `run_pil_op` will
-pick and remember a seed for each application.
+The Filters menu, the Filters/Effects panels and their parameter sliders are all
+generated from these dicts. `FILTER_GROUPS` / `EFFECT_GROUPS` sort the names into groups
+("Blur and Sharpen", …) for the panels and the menu (separators); `grouped()` puts any
+name that isn't in a group into "Other", so a new filter never goes missing.
+
+They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
+the background** (see "Background work" below) and then records it with
+`doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters
+when it rebuilds a state, so a filter must be deterministic: if it uses randomness, give
+it a `seed=None` parameter (like `add_noise`) and `run_pil_op` will pick and remember a
+seed for each application.
+
+### Background work (`jobs.py`)
+
+Filters, effects, color adjustments and their previews run off the UI thread, so the
+window keeps painting and reacting while they work (a small animated bar in the status
+bar shows that something is running).
+
+- **Threads are enough for almost everything.** Pillow and numpy release Python's global
+  lock (GIL) while they crunch pixels. Measured on 4000×3000: with a filter running on a
+  thread, the UI thread is never blocked for more than ~30 ms.
+- **Except the median filter**, which holds the GIL for its whole run (~1 s stalls even on
+  a thread). Functions in `jobs.PROCESS_OPS` are sent to a child process instead
+  (`ProcessPoolExecutor` with "spawn": forking a process with Qt threads is unsafe, and
+  "forkserver" helpers outlived the app when it was killed). Each helper runs a small
+  thread that quits it when the app's process is gone (`_watch_parent`), and a normal quit
+  stops them (`shutdown_processes`, on `aboutToQuit`). Helpers import the main module
+  again, so entry points (`main.py`, `__main__.py`) must keep their
+  `if __name__ == "__main__":` guard. The worker thread just waits for the helper. If you add a filter, time it on a big
+  image in a thread; if the UI stalls, add it to `PROCESS_OPS`.
+- `jobs.run_op(fn, region, params)` is the one function that runs a Pillow op on a QImage
+  region, picking thread or process. The *same* function is stored in the undo step, so
+  the replay (which still runs on the UI thread) gives identical pixels.
+- `jobs.Lane`: one worker thread. `submit(work, done, failed)` runs `work()` on the thread
+  and `done(result)` back on the UI thread (a queued Qt signal). `MainWindow` has two:
+  `apply_lane` (jobs in order) and `preview_lane` (latest only: a new preview replaces the
+  one waiting, so dragging a slider doesn't build a backlog).
+
+**Applying while the user keeps working.** `_start_apply` keeps the layer image as it was
+when the work started (`base`, a free copy-on-write copy). When the result is back,
+`doc.apply_result` checks that the layer still has exactly those pixels (same
+`QImage.cacheKey()`, which changes whenever pixels change). If so, it pushes a
+`PixelsAction` whose first run pastes the ready result (and then drops it: the history
+still stores no images). If not (the user drew, undid, …), the result is thrown away and
+the work starts again on the new pixels. So Apply never has to lock editing, and the
+result is always the filter applied to the pixels it lands on.
+
+**Previews** (`tool_panels._LayerPreview`) work the same way: each request gets a number;
+a result is shown only if it's the newest request and the layer didn't change meanwhile.
+
+**Still on the UI thread:** undo/redo replay (redoing a slow filter re-runs it), the fill
+tool, transformations, opening/saving files.
 
 `flood_fill` is a numpy scanline fill (contiguous region, per-channel tolerance), used by
 the Fill tool.
@@ -492,8 +538,8 @@ close them. **Everything starts closed** (including the Text dock).
 | Panel | Notes |
 |---|---|
 | `DrawingPanel` | tool buttons + pen/shape/fill settings; two-way synced with `ToolState` |
-| `FiltersPanel` / `EffectsPanel` | generated from `imageops.FILTERS` / `EFFECTS` (`_OpListPanel`) |
-| `ColorsPanel` | sliders → debounced (80 ms) live preview via `doc.set_preview`; Apply commits; hiding the panel cancels the preview |
+| `FiltersPanel` / `EffectsPanel` | `_OpListPanel`, generated from `imageops.FILTERS` / `EFFECTS` and their groups. A fixed settings area on top, a scrolling list of grouped, same-size buttons below. Clicking a button only *selects* the operation: its name, `ParamSliders`, a Preview check box and Apply appear on top (the menu does the same through `select(name)`). Preview: debounced (150 ms), computed in the background by `_LayerPreview`, shown with `doc.set_preview`, recomputed when the undo stack index, active layer or selection changes; cleared when the panel hides or the branch changes. `doc.preview` is shared with `ColorsPanel`, so `_LayerPreview.clear()` only clears a preview it made. Random effects keep one seed per operation until Apply, so the preview and the result match exactly |
+| `ColorsPanel` | sliders → debounced (80 ms) live preview via `doc.set_preview` (computed in the background by `_LayerPreview`, shared with the filter panels); Apply leaves the preview on screen until the result arrives, so it doesn't flicker; Apply commits; hiding the panel cancels the preview |
 | `TransformPanel`, `UtilityPanel` | just buttons wired to existing `QAction`s (`_action_button`), one per row so they fit the dock width |
 | `PlaceholderPanel` | Animations and AI (not implemented yet) |
 
@@ -598,7 +644,8 @@ def threshold(pim, level=128):
 
 FILTERS["Threshold"] = (threshold, [("level", "Level", 0, 255, 128, 1)])
 ```
-It now appears in the Filters menu and panel, with a spin box, undo and selection support.
+and add `"Threshold"` to one of the lists in `FILTER_GROUPS`. It now appears in the Filters
+menu and panel, with a slider, preview, undo and selection support.
 
 **A new menu command** — in `MainWindow._build_actions()`:
 ```python

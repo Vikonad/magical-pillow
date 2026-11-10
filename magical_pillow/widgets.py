@@ -1,10 +1,10 @@
 """Small reusable widgets."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QColorDialog, QDoubleSpinBox, QFormLayout, QPushButton, QSpinBox,
-                               QSizePolicy, QWidget)
+from PySide6.QtWidgets import (QColorDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QPushButton,
+                               QSizePolicy, QSlider, QSpinBox, QWidget)
 
 
 class ColorButton(QPushButton):
@@ -102,16 +102,42 @@ def param_widget(spec):
     return w
 
 
-class ParamForm(QWidget):
+class ParamSliders(QWidget):
+    """One row per parameter: its name, a slider and a spin box that stay in sync.
+
+    The slider is for quick dragging, the spin box for typing an exact value. Specs are
+    the same (key, label, min, max, default, step) tuples as `param_widget`. `changed`
+    fires on every edit (used to refresh the filter preview).
+    """
+    changed = Signal()
+
     def __init__(self, specs, parent=None):
         super().__init__(parent)
         lay = QFormLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.widgets = {}
         for spec in specs:
-            w = param_widget(spec)
-            self.widgets[spec[0]] = w
-            lay.addRow(spec[1] + ":", w)
+            key, label, lo, hi, default, step = spec
+            spin = param_widget(spec)
+            spin.setFixedWidth(spin.sizeHint().width())
+            slider = QSlider(Qt.Orientation.Horizontal)
+            # The slider works in whole "steps" from the minimum, so float parameters
+            # (radius 0.5..50 in steps of 0.5) get a slider position for every allowed value.
+            slider.setRange(0, round((hi - lo) / step))
+            slider.setValue(round((default - lo) / step))
+            slider.valueChanged.connect(lambda v, sp=spin, lo=lo, st=step: sp.setValue(lo + v * st))
+            spin.valueChanged.connect(lambda v, sl=slider, lo=lo, st=step: self._spin_moved(sl, v, lo, st))
+            row = QHBoxLayout()
+            row.addWidget(slider, 1)
+            row.addWidget(spin)
+            lay.addRow(label + ":", row)
+            self.widgets[key] = spin
+
+    def _spin_moved(self, slider, value, lo, step):
+        with QSignalBlocker(slider):   # don't bounce back and round the typed value
+            slider.setValue(round((value - lo) / step))
+        self.changed.emit()
 
     def values(self) -> dict:
         return {k: w.value() for k, w in self.widgets.items()}

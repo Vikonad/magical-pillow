@@ -220,6 +220,15 @@ FILTERS = {
     "Equalize": (equalize, []),
 }
 
+# How the Filters / Effects panels and the Filters menu group the operations above.
+# Every name in FILTERS / EFFECTS should appear in exactly one group; anything left out
+# still shows up, in an "Other" group at the end.
+FILTER_GROUPS = {
+    "Color and Tone": ["Grayscale", "Sepia", "Invert", "Auto Contrast", "Equalize"],
+    "Blur and Sharpen": ["Gaussian Blur", "Box Blur", "Smooth", "Median (Denoise)", "Sharpen", "Unsharp Mask"],
+    "Edges and Texture": ["Find Edges", "Contour", "Emboss"],
+}
+
 EFFECTS = {
     "Pixelate": (pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -227,3 +236,18 @@ EFFECTS = {
     "Posterize": (posterize, [("bits", "Bits", 1, 8, 3, 1)]),
     "Solarize": (solarize, [("threshold", "Threshold", 0, 255, 128, 1)]),
 }
+
+EFFECT_GROUPS = {
+    "Stylize": ["Pixelate", "Posterize", "Solarize"],
+    "Light and Noise": ["Vignette", "Add Noise"],
+}
+
+
+def grouped(registry: dict, groups: dict) -> dict:
+    """{group name: [operation names]} covering every operation in `registry`, in order."""
+    out = {g: [n for n in names if n in registry] for g, names in groups.items()}
+    listed = {n for names in out.values() for n in names}
+    rest = [n for n in registry if n not in listed]
+    if rest:
+        out["Other"] = rest
+    return {g: names for g, names in out.items() if names}

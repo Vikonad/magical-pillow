@@ -138,6 +138,11 @@ class Document(QObject):
         self.preview = None
         self._selection = None
 
+    @property
+    def disposed(self) -> bool:
+        """True after dispose() (its tab was closed or its branch deleted)."""
+        return not self._layers and self._pending is None
+
     # ------------------------------------------------------------------ helpers
     @property
     def rect(self) -> QRect:
@@ -355,6 +360,29 @@ class Document(QObject):
             return
         self._push(PixelsAction(self, index, rect, fn, text, inverse))
 
+    def apply_result(self, fn, text: str, index: int, rect: QRect, base: QImage, result: QImage,
+                     seconds: float) -> bool:
+        """Record `fn` as an undo step, using `result` that was computed in the background.
+
+        `result` is `fn(base.copy(rect))`, where `base` is the layer image at the moment the
+        work started. It is only used if layer `index` still holds exactly those pixels
+        (same `cacheKey`: QImage changes the key whenever pixels change); otherwise this
+        returns False and the caller must run the work again on the current pixels.
+        `fn` is kept for replay, so it must give the same result as the background run.
+        `seconds` is how long the work took (used to place checkpoints).
+        """
+        if self.disposed:
+            return False
+        if index >= len(self.layers) or self.layers[index].image.cacheKey() != base.cacheKey():
+            return False
+        rect = QRect(rect).intersected(self.rect)
+        if rect.isEmpty():
+            return True
+        action = PixelsAction(self, index, rect, fn, text, result=result)
+        action.cost = seconds
+        self._push(action)
+        return True
+
     # ------------------------------------------------------------------ layer operations
     def add_layer(self, name: str | None = None, image: QImage | None = None, at: int | None = None):
         name = name or self._unique_layer_name()
@@ -555,19 +583,27 @@ class Action(QUndoCommand):
 class PixelsAction(Action):
     """fn(region) -> region on a rectangle of one layer (filters, fill, text, clear, …)."""
 
-    def __init__(self, doc, index: int, rect: QRect, fn, text: str, inverse=None):
+    def __init__(self, doc, index: int, rect: QRect, fn, text: str, inverse=None, result: QImage | None = None):
         super().__init__(doc, text)
         self.index, self.rect, self.fn, self.inverse = index, QRect(rect), fn, inverse
+        self._result = result   # computed in the background (Document.apply_result); used once
 
-    def _run(self, fn):
+    def _run(self, fn, processed: QImage | None = None):
         layer = self.doc.layers[self.index]
-        processed = fn(layer.image.copy(self.rect))
+        if processed is None:
+            processed = fn(layer.image.copy(self.rect))
         img = QImage(layer.image)
         p = QPainter(img)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         p.drawImage(self.rect.topLeft(), processed)
         p.end()
         layer.image = img
+
+    def first_apply(self):
+        # Paste the background result instead of running fn again, then drop it: the
+        # history stores actions, not images, so later replays run fn.
+        result, self._result = self._result, None
+        self._run(self.fn, result)
 
     def apply(self):
         self._run(self.fn)

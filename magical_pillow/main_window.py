@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import gc
 import inspect
 import random
 import sys
+import time
 import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QPainter, QTransform, QUndoGroup
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, QGridLayout, QInputDialog, QLabel,
-                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
+                               QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
-from . import imageops
+from . import imageops, jobs
 from .canvas import CanvasView
 from .dialogs import NewProjectDialog, ResizeDialog
 from .document import Document, Layer, new_image
@@ -122,6 +124,12 @@ class MainWindow(QMainWindow):
         self.resize(1500, 900)
         self.tools = ToolState()
         self.undo_group = QUndoGroup(self)
+        # Background threads for heavy pixel work (see jobs.py). Apply jobs run in order;
+        # preview jobs replace each other, so only the newest preview is computed.
+        self.apply_lane = jobs.Lane("apply", latest_only=False, parent=self)
+        self.preview_lane = jobs.Lane("preview", latest_only=True, parent=self)
+        self.apply_lane.busy_changed.connect(self._lanes_busy_changed)
+        self.preview_lane.busy_changed.connect(self._lanes_busy_changed)
         self.project: Project | None = None
         self.doc: Document | None = None         # the current branch of the current project
         self.canvas: CanvasView | None = None
@@ -378,15 +386,24 @@ class MainWindow(QMainWindow):
         self.branch_menu.aboutToShow.connect(self._fill_branch_menu)
         self._branch_switch_actions: list[QAction] = []
         fm = mb.addMenu("Filte&rs")
-        for name, (fn, specs) in imageops.FILTERS.items():
-            act = fm.addAction(name + ("…" if specs else ""))
-            act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
-            self._doc_actions.append(act)
+        for i, names in enumerate(imageops.grouped(imageops.FILTERS, imageops.FILTER_GROUPS).values()):
+            if i:
+                fm.addSeparator()
+            for name in names:
+                fn, specs = imageops.FILTERS[name]
+                act = fm.addAction(name + ("…" if specs else ""))
+                act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
+                self._doc_actions.append(act)
+        fm.addSeparator()
         em = fm.addMenu("&Effects")
-        for name, (fn, specs) in imageops.EFFECTS.items():
-            act = em.addAction(name + ("…" if specs else ""))
-            act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
-            self._doc_actions.append(act)
+        for i, names in enumerate(imageops.grouped(imageops.EFFECTS, imageops.EFFECT_GROUPS).values()):
+            if i:
+                em.addSeparator()
+            for name in names:
+                fn, specs = imageops.EFFECTS[name]
+                act = em.addAction(name + ("…" if specs else ""))
+                act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
+                self._doc_actions.append(act)
         fm.addSeparator()
         adj = fm.addAction("Adjust &Colors…")
         adj.triggered.connect(lambda: self.open_panel("Colors Manipulation"))
@@ -402,6 +419,16 @@ class MainWindow(QMainWindow):
             w.setMinimumWidth(90)
             sb.addPermanentWidget(w)
         self.tools.tool_changed.connect(lambda t: sb.showMessage(f"Tool: {TOOLS[t][0]}", 2000))
+
+        # Background work (filters, previews): a small "busy" bar while anything runs.
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setRange(0, 0)              # no known end: an animated "working" bar
+        self.busy_bar.setMaximumWidth(90)
+        self.busy_bar.setMaximumHeight(14)
+        self.busy_bar.setTextVisible(False)
+        self.busy_bar.setToolTip("Working in the background…")
+        self.busy_bar.hide()
+        sb.addPermanentWidget(self.busy_bar)
 
         # Memory readout (resident memory of this process), refreshed every second.
         if process_memory_mb() is not None:
@@ -859,27 +886,64 @@ class MainWindow(QMainWindow):
 
     # ================================================================== filters
     def run_pil_op(self, fn, name: str, params: dict):
+        """Apply a Pillow operation to the active layer (inside the selection), as one undo step.
+
+        The work runs on a background thread (see jobs.py), so the UI stays smooth; the
+        undo step is added when it's done.
+        """
         if self.doc is None:
             return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            params = dict(params)   # the history re-runs this later with the same settings
-            if "seed" in inspect.signature(fn).parameters and params.get("seed") is None:
-                params["seed"] = random.getrandbits(32)   # random effects must repeat exactly
-            self.doc.apply_to_layer(
-                lambda region: imageops.pil_to_qimage(fn(imageops.qimage_to_pil(region), **params)), name)
-        except Exception as exc:
-            traceback.print_exc()
+        params = dict(params)   # the history re-runs this later with the same settings
+        if "seed" in inspect.signature(fn).parameters and params.get("seed") is None:
+            params["seed"] = random.getrandbits(32)   # random effects must repeat exactly
+        # The same function runs in the background now and on the UI thread when the
+        # history replays, so both give the same pixels.
+        op = functools.partial(jobs.run_op, fn, params=params)
+        doc = self.doc
+        self._start_apply(doc, op, name, doc.active, doc.work_rect())
+
+    def _start_apply(self, doc, op, name: str, index: int, rect):
+        """Run `op` on layer `index` of `doc` in the background, then record it.
+
+        If the layer's pixels changed while it ran (the user kept drawing, undid, …), the
+        result would be stale, so it starts again on the new pixels. That way Apply never
+        has to block editing.
+        """
+        if doc.disposed or index >= len(doc.layers):
+            return
+        base = QImage(doc.layers[index].image)   # shares pixels (copy-on-write): free
+        rect = QRect(rect)
+
+        def work():                               # worker thread
+            t = time.perf_counter()
+            out = op(base.copy(rect))
+            return out, time.perf_counter() - t
+
+        def done(res):                            # UI thread
+            out, seconds = res
+            if doc.apply_result(op, name, index, rect, base, out, seconds):
+                self.statusBar().showMessage(f"Applied {name}", 2500)
+            elif not doc.disposed:
+                self._start_apply(doc, op, name, index, rect)
+
+        def failed(exc):
             QMessageBox.critical(self, APP_TITLE, f"{name} failed:\n\n{exc}")
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.statusBar().showMessage(f"Applied {name}", 2500)
+
+        self.apply_lane.submit(work, done, failed)
+        self.statusBar().showMessage(f"Applying {name}…")
+
+    def _lanes_busy_changed(self, *_):
+        self.busy_bar.setVisible(self.apply_lane.busy or self.preview_lane.busy)
 
     def _menu_filter(self, name, fn, specs):
+        """Filters without settings run straight away; the others open their panel with
+        that filter selected, so its settings are ready to change."""
         if not specs:
             self.run_pil_op(fn, name, {})
         else:
-            self.open_panel("Effects" if name in imageops.EFFECTS else "Filters")
+            panel_name = "Effects" if name in imageops.EFFECTS else "Filters"
+            self.open_panel(panel_name)
+            self.panels[panel_name].select(name)
 
     # ================================================================== help
     def about(self):
