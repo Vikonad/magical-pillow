@@ -614,6 +614,33 @@ Notes on the Distortion group:
 - Glitch / Datamosh use the seed: shifted slices, channel swaps, red/blue split, scan
   lines; or blocks copied along per-row motion vectors from the result so far (smears).
 
+Notes on the Texture and Pattern group:
+
+- Surfaces (paper, canvas) are height maps lit from one side by `_relief`. It scales the
+  slopes so their spread is 1, so "strength" means the same amount of shading whatever
+  the height map's units (±20 % for paper, ±30 % for canvas at 100 %).
+- Paper: noise fields of several sizes (fine, rough watercolor); handmade adds fibers
+  (thresholded `_streaks` at 5 random angles); crumpled uses ridged noise (1 − |noise|)
+  for sharp creases. Canvas: plain weave, the vertical thread on top where column + row
+  is even, with the thread positions bent by smooth noise (`irregular`).
+- Halftone reuses `_halftone`; CMYK takes out the gray part as black and screens C, M, Y,
+  K at 15°, 75°, 0°, 45° (turned with the angle), multiplied on the paper.
+- Hatching: up to four line layers (0°, 90°, 45°, −45° + angle) that start at darker and
+  darker tones; each line gets thicker as the tone darkens.
+- Embroidery: cross-stitch shrinks the picture to one pixel per stitch, picks
+  `_kmeans_palette` colors, and draws two shaded diagonal threads per cell over cloth
+  with holes at the corners. Satin stitch finds color areas on a half-size bilateral-
+  smoothed copy (the slow part), gives each area its own stitch direction, and outlines
+  the areas. ~2–3.5 s on 12 MP, the slowest of the group.
+- Cracked glass, snow and rain draw their shapes one by one with OpenCV (polylines,
+  circles, lines) from the seed. Glass pieces are the connected areas between cracks
+  (`cv2.connectedComponents`); each piece but the biggest gets a small random shift and
+  brightness change. Sizes scale with `_unit` (shorter side / 1000).
+- Bokeh: a sharp area around the focus point, then a blend into two blur levels (40 %
+  and 100 %). The blur is done in linear light on a brightened copy (bright spots
+  become bright discs) with an aperture-shaped kernel (`_kernel_shape`: circle,
+  hexagon, heart, star), on a smaller copy when the radius is big.
+
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters

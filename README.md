@@ -46,6 +46,9 @@ Requires Python 3.10+.
     light leak
   - *Distortion*: ripples / water waves, twirl, swirl, pixel stretch, fish-eye, bulge /
     pinch, page curl, mirror / kaleidoscope, glitch / datamosh
+  - *Texture and Pattern*: halftone dots (black, CMYK, color), hatch shading, paper
+    texture, canvas texture, embroidery (cross-stitch, satin stitch), cracked glass, snow,
+    rain, bokeh background blur
   - *Other*: pixelate, add noise, vignette
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer

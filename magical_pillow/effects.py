@@ -1079,6 +1079,456 @@ def glitch(pim, style="Glitch", amount=50, block=32, shift=12, seed=None):
     return io._premultiplied(fn)(pim)
 
 
+# --------------------------------------------------------------------------- texture and pattern
+# Surface textures (paper, canvas) are height maps lit from one side (`_relief`); patterns
+# (dots, hatching, stitches) are drawn from each pixel's position in a repeating cell.
+# Weather and cracks are drawn shape by shape (cv2.circle / cv2.line) from the seed.
+# Sizes that should look the same on a small and a big image use `unit` = the shorter
+# side / 1000 (so "size 10" is 1 % of the shorter side).
+
+def _relief(height, light=135, strength=0.1):
+    """Shading of a bumpy surface lit from `light` degrees (0 = from the right, 90 = from
+    the top): 1 on flat parts, brighter on slopes that face the light, darker on the
+    others. The slopes are scaled so their spread (std) is 1: `strength` is then simply
+    how much the shading varies (0.1 = about ±10 %), whatever the height map's units."""
+    cv2 = _cv()
+    gx = cv2.Sobel(height, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(height, cv2.CV_32F, 0, 1, ksize=3)
+    t = np.radians(light)
+    # a slope rising away from the light faces it: brighter
+    s = gx * np.float32(np.cos(t)) - gy * np.float32(np.sin(t))
+    s /= max(float(np.sqrt((gx * gx + gy * gy).mean() / 2)), 1e-6)
+    return 1 - strength * s
+
+
+def _unit(w, h):
+    return max(min(w, h), 1) / 1000
+
+
+def _kernel_shape(radius, shape):
+    """Normalized blur kernel shaped like the lens aperture (circle, hexagon, heart, star),
+    drawn 4× larger and shrunk so its edge is smooth."""
+    cv2 = _cv()
+    r = max(1.0, float(radius))
+    size = 2 * int(np.ceil(r)) + 1
+    big = size * 4
+    k = np.zeros((big, big), np.float32)
+    c = big / 2
+    R = r * 4
+    if shape == "Circle":
+        cv2.circle(k, (round(c * 16), round(c * 16)), round(R * 16), 1.0, -1, cv2.LINE_AA, shift=4)
+    else:
+        t = np.linspace(0, 2 * np.pi, 120, endpoint=False)
+        if shape == "Hexagon":
+            t = np.radians(np.arange(6) * 60 + 30)
+            px, py = np.cos(t), np.sin(t)
+        elif shape == "Star":
+            t = np.radians(np.arange(10) * 36 - 90)
+            rr = np.where(np.arange(10) % 2 == 0, 1.0, 0.45)
+            px, py = rr * np.cos(t), rr * np.sin(t)
+        else:                                                   # heart (classic curve), point down
+            px = 16 * np.sin(t) ** 3 / 17
+            py = -(13 * np.cos(t) - 5 * np.cos(2 * t) - 2 * np.cos(3 * t) - np.cos(4 * t)) / 17 + 0.1
+        pts = np.stack([c + px * R, c + py * R], 1)
+        cv2.fillPoly(k, [np.round(pts * 16).astype(np.int32)], 1.0, cv2.LINE_AA, shift=4)
+    k = cv2.resize(k, (size, size), interpolation=cv2.INTER_AREA)
+    return k / max(float(k.sum()), 1e-6)
+
+
+HALFTONE_STYLES = ["Black ink", "CMYK", "Color dots"]
+
+
+def halftone_dots(pim, style="Black ink", size=10, angle=45, paper="#ffffff"):
+    """Halftone: the picture printed as dots, bigger where it's darker — like newspapers
+    and old comics. "CMYK" prints cyan, magenta, yellow and black screens at four angles
+    (the rosette pattern of color printing); "Color dots" uses the picture's own colors.
+    `size` is the distance between dots in px."""
+    def fn(a):
+        pc = _rgb01(paper)
+        cell = max(2.0, float(size))
+        if style == "CMYK":
+            cmy = 1 - a
+            k = cmy.min(-1)
+            cmy = (cmy - k[..., None]) / np.maximum(1 - k, 1e-3)[..., None]
+            out = np.broadcast_to(pc, a.shape).copy()
+            # (amount of ink, screen angle, which RGB channels the ink absorbs)
+            for amt, ang, ch in ((cmy[..., 0], 15, [0]), (cmy[..., 1], 75, [1]), (cmy[..., 2], 0, [2]),
+                                 (k, 45, [0, 1, 2])):
+                cov = _halftone(1 - amt, cell, ang + angle - 45)
+                for c in ch:
+                    out[..., c] *= 1 - cov
+            return out
+        cov = _halftone(_luma(a), cell, angle)[..., None]
+        if style == "Color dots":
+            ink = _gauss(a, cell / 2) * 0.85
+        else:
+            ink = np.zeros(3, np.float32)
+        return pc * (1 - cov) + ink * cov
+    return _rgb_image(fn)(pim)
+
+
+HATCH_STYLES = ["Ink", "Pencil"]
+HATCH_BACKGROUNDS = ["White paper", "Image colors"]
+
+
+def hatch_shading(pim, spacing=6, layers=3, angle=45, style="Ink", background="White paper", seed=None):
+    """Hatching: shading drawn with parallel lines, like an engraving or a pen drawing.
+    Light areas stay blank; darker areas get thicker lines, then a second set of lines
+    across them (cross-hatching), then more. `spacing` is the gap between lines in px."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        sp = max(2.0, float(spacing))
+        dark = 1 - _gauss(_luma(a), sp * 0.4)
+        xs = np.arange(w, dtype=np.float32)[None, :]
+        ys = np.arange(h, dtype=np.float32)[:, None]
+        pencil = style == "Pencil"
+        # lines wobble a little, like drawn by hand (more for pencil)
+        wobble = _noise_field(rng, h, w, sp * 10) * sp * (0.25 if pencil else 0.08)
+        ink = np.zeros((h, w), np.float32)
+        for i, (turn, start) in enumerate(zip((0, 90, 45, -45), (0.15, 0.4, 0.6, 0.78))):
+            if i >= layers:
+                break
+            t = np.radians(angle + turn)
+            u = (xs * np.float32(np.cos(t)) + ys * np.float32(np.sin(t)) + wobble) / sp
+            d = np.abs(u - np.round(u))                          # 0 on a line, 0.5 between lines
+            amt = np.clip((dark - start) / (1 - start), 0, 1)
+            half = 0.04 + 0.3 * amt                              # darker → thicker line
+            soft = 0.8 if pencil else 0.5
+            cov = np.clip((half - d) * sp / soft + 0.5, 0, 1) * _smoothstep(start, start + 0.08, dark)
+            if pencil:
+                cov *= np.clip(0.65 + 0.35 * _streaks(rng, h, w, sp * 3, angle + turn), 0, 1)
+            np.maximum(ink, cov, out=ink)
+        ink = ink[..., None]
+        if background == "Image colors":
+            base = 1 - (1 - _gauss(a, 1.0)) * 0.45                 # light washes of the colors
+            line = a * 0.3
+        else:
+            base = np.full_like(a, 0.98)
+            line = np.float32(0.25 if pencil else 0.05)
+        return base * (1 - ink) + line * ink
+    return _rgb_image(fn)(pim)
+
+
+PAPER_TYPES = ["Fine grain", "Watercolor (rough)", "Handmade (fibers)", "Crumpled"]
+
+
+def paper_texture(pim, paper="Fine grain", strength=50, scale=100, color="#f3ead6", tint=30, light=135, seed=None):
+    """Lays the picture on paper: the bumps of the paper catch the light from one side
+    (`light`, degrees). `tint` mixes in the paper's color (multiply), for an aged or
+    colored paper. `scale` (%) makes the paper's grain bigger or smaller."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        s = max(0.3, scale / 100 * max(1.0, _unit(w, h) * 1.5))   # grain grows a little with the image
+        nf = lambda size: _noise_field(rng, h, w, size * s) * size * s
+        if paper == "Fine grain":
+            hgt = 0.5 * nf(1.2) + 0.25 * nf(4) + 0.1 * nf(16)
+            shade_tex = 0
+        elif paper == "Watercolor (rough)":
+            # cold-press paper: rounded pits and bumps of several sizes
+            hgt = 0.35 * nf(3) + 0.3 * nf(8) + 0.12 * nf(24) + 0.3 * nf(1.2)
+            shade_tex = 0
+        elif paper == "Handmade (fibers)":
+            hgt = 0.4 * nf(1.5) + 0.15 * nf(10)
+            fib = np.zeros((h, w), np.float32)
+            for _ in range(5):
+                st = _streaks(rng, h, w, 25 * s, rng.uniform(0, 180))
+                np.maximum(fib, _smoothstep(2.0, 3.2, st), out=fib)
+            hgt += fib * 1.5 * s
+            shade_tex = fib * 0.06                              # fibers are a bit lighter
+        else:                                                   # crumpled: sharp creases
+            big = 1 - np.abs(_noise_field(rng, h, w, 80 * s))
+            mid = 1 - np.abs(_noise_field(rng, h, w, 30 * s))
+            hgt = (big * 30 + mid * 10) * s + 0.4 * nf(1.5)
+            shade_tex = 0
+        shade = _relief(hgt, light, strength / 100 * (0.3 if paper == "Crumpled" else 0.2)) + shade_tex
+        paper_col = 1 - tint / 100 * (1 - _rgb01(color))
+        return a * paper_col * shade[..., None]
+    return _rgb_image(fn)(pim)
+
+
+def canvas_texture(pim, weave=4.0, strength=50, irregular=40, light=135, seed=None):
+    """Painter's canvas: the picture on a woven fabric of threads going over and under each
+    other, lit from one side. `weave` is the thread width in px; `irregular` (%) makes the
+    threads uneven like real linen instead of a perfect grid."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        tw = max(1.5, float(weave))
+        k = irregular / 100
+        xs = np.arange(w, dtype=np.float32)[None, :] + _noise_field(rng, h, w, tw * 15) * tw * 0.35 * k
+        ys = np.arange(h, dtype=np.float32)[:, None] + _noise_field(rng, h, w, tw * 15) * tw * 0.35 * k
+        u, v = xs / tw, ys / tw
+        iu, iv = np.floor(u), np.floor(v)
+        fu, fv = u - iu, v - iv
+        # plain weave: the vertical thread is on top where (column + row) is even
+        over = (iu + iv) % 2 == 0
+        warp = np.sin(np.pi * fu) * (0.55 + 0.45 * np.sin(np.pi * fv))
+        weft = np.sin(np.pi * fv) * (0.55 + 0.45 * np.sin(np.pi * fu))
+        hgt = np.where(over, warp, weft).astype(np.float32)
+        # thicker and thinner bits along the threads (slubs) and fine fiber fuzz
+        hgt *= 1 + 0.3 * k * _noise_field(rng, h, w, tw * 6)
+        hgt += 0.12 * _noise_field(rng, h, w, 1.0)
+        shade = _relief(hgt, light, strength / 100 * 0.3)
+        # the gaps between threads are a little dark
+        shade *= 1 - strength / 100 * 0.25 * (1 - _smoothstep(0.0, 0.35, hgt))
+        return a * shade[..., None]
+    return _rgb_image(fn)(pim)
+
+
+EMBROIDERY_STYLES = ["Cross-stitch", "Satin stitch"]
+
+
+def _nearest_index(a, palette):
+    """Index of the closest palette color for every pixel (in strips, to save memory)."""
+    out = np.empty(a.shape[:2], np.uint8)
+    for y in range(0, a.shape[0], 256):
+        s = a[y:y + 256]
+        out[y:y + 256] = ((s[..., None, :] - palette) ** 2).sum(-1).argmin(-1)
+    return out
+
+
+def embroidery(pim, style="Cross-stitch", stitch=16, colors=12, fabric="#efe8d6"):
+    """Embroidery: the picture sewn in a few thread colors. "Cross-stitch": one X per
+    square of the fabric grid (`stitch` px), on Aida cloth with its holes. "Satin
+    stitch": each color area filled with long, shiny parallel stitches, each area in
+    its own direction, with a dark outline."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        s = max(3, int(stitch))
+        if style == "Cross-stitch":
+            gw, gh = (w + s - 1) // s, (h + s - 1) // s
+            small = cv2.resize(a, (gw, gh), interpolation=cv2.INTER_AREA)
+            pal = _kmeans_palette(small, colors)
+            cells = _nearest_color(small, pal)
+            col = np.repeat(np.repeat(cells, s, 0), s, 1)[:h, :w]
+            fx = ((np.arange(w) % s + 0.5) / s).astype(np.float32)[None, :]
+            fy = ((np.arange(h) % s + 0.5) / s).astype(np.float32)[:, None]
+            # fabric: a woven look and a hole at each grid corner
+            fab = _rgb01(fabric)
+            weave = 0.96 + 0.04 * np.sin(fx * np.pi * 6) * np.sin(fy * np.pi * 6)
+            corner = np.sqrt(np.minimum(fx, 1 - fx) ** 2 + np.minimum(fy, 1 - fy) ** 2)
+            hole = 1 - 0.45 * (1 - _smoothstep(0.08, 0.16, corner))
+            out = fab * (weave * hole)[..., None]
+            half = 0.23                                         # thread half-width, in cells
+            for i, (across, along) in enumerate(((np.abs(fx - fy), fx + fy), (np.abs(fx + fy - 1), fx - fy))):
+                d = across / np.sqrt(2)
+                cov = np.clip((half - d) * s + 0.5, 0, 1)
+                cov *= _smoothstep(0.05, 0.14, corner)              # threads go into the holes
+                prof = np.sqrt(np.clip(1 - d / half, 0, 1))         # round thread: light on top
+                twist = 0.93 + 0.07 * np.sin((along * 2.5 - d * 6) * np.pi * 2)   # twisted strands
+                shade = (0.7 + 0.4 * prof) * twist * (0.88 if i == 0 else 1.0)   # bottom thread darker
+                thread = col * shade[..., None] + (0.15 * prof ** 6)[..., None]
+                out = out * (1 - cov[..., None]) + thread * cov[..., None]
+            return out
+        # Satin stitch: color areas from a smoothed copy, cleaned up with a median filter
+        # (worked out on a half-size copy: the bilateral smoothing is the slow part)
+        hw_, hh_ = max(1, w // 2), max(1, h // 2)
+        sm = _smooth_colors(cv2.resize(a, (hw_, hh_), interpolation=cv2.INTER_AREA), 60)
+        pal = _kmeans_palette(sm, colors)
+        lab = cv2.resize(_nearest_index(sm, pal), (w, h), interpolation=cv2.INTER_NEAREST)
+        lab = cv2.medianBlur(lab, 5 if s < 12 else 7)
+        angles = np.radians(np.float32(30) + np.arange(len(pal), dtype=np.float32) * 67)
+        t = angles[lab]
+        xs = np.arange(w, dtype=np.float32)[None, :]
+        ys = np.arange(h, dtype=np.float32)[:, None]
+        tw = max(1.5, s * 0.45)                                 # thread width
+        u = (xs * np.cos(t) + ys * np.sin(t)) / tw
+        row = np.floor(u)
+        # each thread row is a run of stitches `stitch × 3` long, starting at a random spot
+        off = np.modf(np.sin(row * 12.9898) * 43758.5453)[0]
+        v = (-xs * np.sin(t) + ys * np.cos(t)) / (s * 3) + off
+        fu, fv = u - row, v - np.floor(v)
+        prof = np.sqrt(np.clip(np.sin(np.pi * fu), 0, 1))
+        ends = _smoothstep(0, 0.06, fv) * _smoothstep(0, 0.06, 1 - fv)
+        shade = 0.68 + 0.37 * prof * (0.75 + 0.25 * ends)
+        out = pal[lab] * shade[..., None] + (0.22 * prof ** 8 * ends)[..., None]
+        k = np.ones((3, 3), np.uint8)
+        edge = (cv2.dilate(lab, k) != cv2.erode(lab, k)).astype(np.float32)
+        edge = _gauss(edge, max(0.6, tw * 0.3))
+        return out * (1 - 0.6 * np.clip(edge * 1.5, 0, 1))[..., None]
+    return _rgb_image(fn)(pim)
+
+
+def cracked_glass(pim, center_x=50, center_y=50, cracks=18, size=60, shift=4.0, lines=70, seed=None):
+    """Broken glass in front of the picture: cracks run out from the point of impact
+    (center X/Y), joined by rings like a spider web. Each piece of glass bends the picture
+    a little differently (`shift`), and the cracks catch the light (`lines`). `size` is
+    the radius of the broken area in % of the shorter side."""
+    def fn(a):
+        cv2 = _cv()
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        unit = _unit(w, h)
+        cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+        R = max(4.0, min(w, h) * size / 100)
+        n = max(3, int(cracks))
+        steps = 24
+        step = R / steps
+        # radial cracks: wobbly lines from the center, of random length
+        rays = []
+        for i in range(n):
+            ang = 2 * np.pi * (i + rng.uniform(-0.35, 0.35)) / n
+            reach = int(steps * rng.uniform(0.6, 1.6))
+            dirs = ang + np.cumsum(rng.normal(0, 0.06, reach))
+            px = cx + np.concatenate([[0], np.cumsum(np.cos(dirs) * step)])
+            py = cy + np.concatenate([[0], np.cumsum(np.sin(dirs) * step)])
+            rays.append(np.stack([px, py], 1))
+        mask = np.zeros((h, w), np.uint8)
+        lw = max(1, round(unit * 0.7))
+        polys = list(rays)
+        # rings between neighbouring cracks: closer together near the center
+        ring = 1.5
+        while ring < steps * 1.3:
+            p_link = 0.9 - 0.5 * ring / steps
+            for i in range(n):
+                a1, a2 = rays[i], rays[(i + 1) % n]
+                k1 = int(ring * rng.uniform(0.85, 1.15))
+                k2 = int(ring * rng.uniform(0.85, 1.15))
+                if k1 < len(a1) and k2 < len(a2) and rng.random() < p_link:
+                    p1, p2 = a1[k1], a2[k2]
+                    mid = (p1 + p2) / 2
+                    mid += (np.array([cx, cy]) - mid) * rng.uniform(0.02, 0.12)   # rings sag inwards
+                    polys.append(np.stack([p1, mid, p2]))
+            ring *= 1.55
+        # a few short splinters right at the impact
+        for _ in range(n):
+            ang = rng.uniform(0, 2 * np.pi)
+            r0, r1 = rng.uniform(0, 0.5) * step, rng.uniform(0.6, 2.5) * step
+            polys.append(np.array([[cx + np.cos(ang) * r0, cy + np.sin(ang) * r0],
+                                   [cx + np.cos(ang) * r1, cy + np.sin(ang) * r1]]))
+        cv2.polylines(mask, [np.round(p * 16).astype(np.int32) for p in polys], False, 255, lw, cv2.LINE_AA, shift=4)
+        # pieces of glass = areas the cracks enclose; each one shifts the picture a bit
+        count, labels = cv2.connectedComponents((mask < 128).astype(np.uint8), connectivity=4)
+        sh = shift * unit * 2
+        off = rng.normal(0, sh, (count, 2)).astype(np.float32)
+        gain = (1 + rng.normal(0, 0.035, count)).astype(np.float32)
+        off[0], gain[0] = 0, 1                                  # label 0: the cracks themselves
+        biggest = np.bincount(labels.ravel()).argmax()
+        off[biggest], gain[biggest] = 0, 1                      # the unbroken glass stays put
+        xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+        out = cv2.remap(a, xs + off[labels, 0], ys + off[labels, 1], cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REFLECT) * gain[labels][..., None]
+        # cracks: a bright edge with a dark shadow next to it, and a faint glow
+        m = mask.astype(np.float32) / 255
+        shadow = np.roll(m, (lw, lw), (0, 1))
+        k = lines / 100
+        out *= (1 - 0.5 * k * np.clip(shadow - m, 0, 1))[..., None]
+        light = (m * 0.75 + _gauss(m, 2 * lw) * 0.3) * k
+        return _screen(out, light[..., None])
+    return _rgb_image(fn)(pim)
+
+
+def snow(pim, amount=50, size=50, depth=50, wind=0, motion=0, haze=15, seed=None):
+    """Falling snow: flakes in three layers — many small ones far away, bigger soft
+    out-of-focus ones close to the camera (`depth` blurs them). `wind` tilts the fall
+    (degrees) and `motion` streaks the flakes as with a slow shutter. `haze` adds a
+    wintry white mist."""
+    def fn(a):
+        cv2 = _cv()
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        unit = _unit(w, h)
+        mp = w * h / 1e6
+        light = np.zeros((h, w), np.float32)
+        # (flakes per megapixel at amount 50, radius × size, blur, brightness)
+        for density, rad, blur, bright in ((900, 1.0, 0.25, 0.6), (250, 2.2, 0.5, 0.8), (40, 5.0, 1.0, 0.85)):
+            layer = np.zeros((h, w), np.float32)
+            n = int(density * mp * amount / 50)
+            if n == 0:
+                continue
+            xs = rng.uniform(0, w, n)
+            ys = rng.uniform(0, h, n)
+            rs = rad * size / 50 * unit * rng.uniform(0.6, 1.4, n)
+            vs = bright * rng.uniform(0.6, 1.0, n)
+            for x, y, r, v in zip(xs, ys, rs, vs):
+                cv2.circle(layer, (int(x * 16), int(y * 16)), max(1, int(r * 16)), float(v), -1, cv2.LINE_AA, shift=4)
+            sig = (depth / 100) * blur * rad * size / 50 * unit * 1.5
+            if sig > 0.3:
+                layer = _gauss(layer, sig) * (1 + 0.4 * depth / 100 * blur)   # soft discs stay visible
+            if motion > 0:
+                ln = motion / 100 * min(w, h) * 0.03 * rad
+                if ln >= 2:
+                    layer = cv2.filter2D(layer, -1, _line_kernel(ln, 90 - wind), borderType=cv2.BORDER_REFLECT)
+            light += layer
+        base = a * (1 - haze / 100 * 0.5) + np.float32(0.92) * haze / 100 * 0.5
+        return _screen(base, light[..., None])
+    return _rgb_image(fn)(pim)
+
+
+def rain(pim, amount=50, length=6, angle=10, brightness=50, darken=25, seed=None):
+    """Rain: thin streaks of falling drops in three layers (far, middle, near), and a
+    darker, cooler, wet-weather mood (`darken`). `angle` tilts the rain from vertical;
+    `length` is the streak length in % of the shorter side."""
+    def fn(a):
+        cv2 = _cv()
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        unit = _unit(w, h)
+        mp = w * h / 1e6
+        t = np.radians(angle)
+        light = np.zeros((h, w), np.float32)
+        # (drops per megapixel at amount 50, length ×, line width ×, blur, brightness)
+        for density, lmul, wid, blur, bright in ((1200, 0.5, 0.8, 0.5, 0.25), (350, 1.0, 1.2, 0.7, 0.4),
+                                                 (60, 1.8, 2.5, 1.2, 0.5)):
+            layer = np.zeros((h, w), np.float32)
+            n = int(density * mp * amount / 50)
+            if n == 0:
+                continue
+            ln = length / 100 * min(w, h) * lmul * rng.uniform(0.7, 1.3, n)
+            x0 = rng.uniform(-0.2 * w, 1.2 * w, n)
+            y0 = rng.uniform(-0.2 * h, h, n)
+            x1, y1 = x0 + np.sin(t) * ln, y0 + np.cos(t) * ln
+            vs = bright * rng.uniform(0.5, 1.0, n)
+            th = max(1, round(wid * unit))
+            for p0x, p0y, p1x, p1y, v in zip(x0, y0, x1, y1, vs):
+                cv2.line(layer, (int(p0x * 16), int(p0y * 16)), (int(p1x * 16), int(p1y * 16)), float(v), th,
+                         cv2.LINE_AA, shift=4)
+            sig = blur * wid * unit
+            if sig > 0.3:
+                layer = _gauss(layer, sig)
+            light += layer
+        k = darken / 100
+        base = a * (1 - 0.5 * k) * (1 + k * np.float32([-0.08, -0.02, 0.06]))   # darker and bluer
+        return _screen(base, light[..., None] * np.float32([0.85, 0.9, 1.0]) * (brightness / 50))
+    return _rgb_image(fn)(pim)
+
+
+BOKEH_SHAPES = ["Circle", "Hexagon", "Heart", "Star"]
+
+
+def bokeh_blur(pim, center_x=50, center_y=50, focus=25, transition=40, blur=2.0, highlights=50, shape="Circle"):
+    """Bokeh background blur: the picture stays sharp in a round area around (center X,
+    center Y) and melts into a soft, out-of-focus background; bright points turn into
+    discs (or hexagons, hearts, stars) like a fast camera lens. `focus` and `blur` are in
+    % of the shorter side; `transition` is how gradually the blur starts."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        r = max(1.0, min(w, h) * blur / 100)
+        f = max(1.0, r / 14)                                    # blur a smaller copy if the blur is big
+        sw, sh = max(1, round(w / f)), max(1, round(h / f))
+        lin = a ** 2.2                                          # light adds up in linear light
+        bright = _smoothstep(0.7, 1.0, _luma(a)) ** 2
+        lin_b = lin * (1 + highlights / 100 * 6 * bright)[..., None]
+        small = cv2.resize(lin_b, (sw, sh), interpolation=cv2.INTER_AREA)
+        levels = []
+        for frac in (0.4, 1.0):
+            k = _kernel_shape(r * frac / f, shape)
+            b = cv2.filter2D(small, -1, k, borderType=cv2.BORDER_REFLECT)
+            levels.append(np.clip(_upscale(b, w, h), 0, None) ** (1 / 2.2))
+        # 0 inside the focus area, 1 where the blur is full
+        _, _, dx, dy, _, _ = _grid(w, h, center_x, center_y)
+        d = np.sqrt(dx * dx + dy * dy) / max(1.0, min(w, h) * focus / 100)
+        t = _smoothstep(1.0, 1.0 + 0.05 + transition / 100 * 2.5, d)[..., None]
+        near = np.clip(t * 2, 0, 1)
+        far = np.clip(t * 2 - 1, 0, 1)
+        return (a * (1 - near) + levels[0] * near) * (1 - far) + levels[1] * far
+    return _rgb_image(fn)(pim)
+
+
 # --------------------------------------------------------------------------- registry
 # name: (function, parameter specs) — specs as in widgets.ParamSliders.
 EFFECTS = {
@@ -1150,6 +1600,36 @@ EFFECTS = {
                                   ("rotation", "Kaleidoscope turn °", 0, 360, 0, 1)]),
     "Glitch / Datamosh": (glitch, [("style", "Style", "choice", GLITCH_STYLES, "Glitch"), ("amount", "Amount %", 0, 100, 50, 1),
                                    ("block", "Block size", 4, 128, 32, 1), ("shift", "Color split px", 0, 100, 12, 1)]),
+    # Texture and Pattern
+    "Halftone Dots": (halftone_dots, [("style", "Style", "choice", HALFTONE_STYLES, "Black ink"),
+                                      ("size", "Dot spacing px", 3, 80, 10, 1), ("angle", "Angle °", 0, 90, 45, 1),
+                                      ("paper", "Paper", "color", "#ffffff")]),
+    "Hatch Shading": (hatch_shading, [("spacing", "Line spacing px", 2, 40, 6, 1), ("layers", "Line layers", 1, 4, 3, 1),
+                                      ("angle", "Angle °", -90, 90, 45, 1), ("style", "Style", "choice", HATCH_STYLES, "Ink"),
+                                      ("background", "Background", "choice", HATCH_BACKGROUNDS, "White paper")]),
+    "Paper Texture Overlay": (paper_texture, [("paper", "Paper", "choice", PAPER_TYPES, "Fine grain"),
+                                              ("strength", "Strength %", 0, 100, 50, 1), ("scale", "Grain size %", 25, 400, 100, 5),
+                                              ("color", "Paper color", "color", "#f3ead6"), ("tint", "Paper tint %", 0, 100, 30, 1),
+                                              ("light", "Light from °", 0, 360, 135, 5)]),
+    "Canvas Texture": (canvas_texture, [("weave", "Thread width px", 1.5, 20.0, 4.0, 0.5),
+                                        ("strength", "Strength %", 0, 100, 50, 1), ("irregular", "Unevenness %", 0, 100, 40, 1),
+                                        ("light", "Light from °", 0, 360, 135, 5)]),
+    "Embroidery Stitch": (embroidery, [("style", "Style", "choice", EMBROIDERY_STYLES, "Cross-stitch"),
+                                       ("stitch", "Stitch size px", 3, 60, 16, 1), ("colors", "Thread colors", 2, 32, 12, 1),
+                                       ("fabric", "Fabric", "color", "#efe8d6")]),
+    "Cracked Glass": (cracked_glass, [("center_x", "Impact X %", 0, 100, 50, 1), ("center_y", "Impact Y %", 0, 100, 50, 1),
+                                      ("cracks", "Cracks", 3, 60, 18, 1), ("size", "Size %", 5, 200, 60, 1),
+                                      ("shift", "Bend", 0.0, 20.0, 4.0, 0.5), ("lines", "Crack brightness %", 0, 100, 70, 1)]),
+    "Snow": (snow, [("amount", "Amount %", 1, 200, 50, 1), ("size", "Flake size %", 10, 300, 50, 5),
+                    ("depth", "Depth blur %", 0, 100, 50, 1), ("wind", "Wind °", -60, 60, 0, 1),
+                    ("motion", "Motion %", 0, 100, 0, 1), ("haze", "Haze %", 0, 100, 15, 1)]),
+    "Rain": (rain, [("amount", "Amount %", 1, 200, 50, 1), ("length", "Streak length %", 1, 30, 6, 1),
+                    ("angle", "Angle °", -60, 60, 10, 1), ("brightness", "Brightness %", 0, 200, 50, 1),
+                    ("darken", "Rainy mood %", 0, 100, 25, 1)]),
+    "Bokeh Background Blur": (bokeh_blur, [("center_x", "Focus X %", 0, 100, 50, 1), ("center_y", "Focus Y %", 0, 100, 50, 1),
+                                           ("focus", "Sharp area %", 0, 150, 25, 1), ("transition", "Transition %", 0, 100, 40, 1),
+                                           ("blur", "Blur %", 0.2, 10.0, 2.0, 0.1), ("highlights", "Bright discs %", 0, 100, 50, 1),
+                                           ("shape", "Disc shape", "choice", BOKEH_SHAPES, "Circle")]),
     # Older effects (until their groups replace them)
     "Pixelate": (io.pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (io.add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -1165,4 +1645,6 @@ EFFECT_GROUPS = {
                        "Light Leak"],
     "Distortion": ["Ripple / Water Waves", "Twirl", "Swirl", "Pixel Stretch", "Fish-eye", "Bulge / Pinch", "Page Curl",
                    "Mirror Warp", "Glitch / Datamosh"],
+    "Texture and Pattern": ["Halftone Dots", "Hatch Shading", "Paper Texture Overlay", "Canvas Texture",
+                            "Embroidery Stitch", "Cracked Glass", "Snow", "Rain", "Bokeh Background Blur"],
 }
