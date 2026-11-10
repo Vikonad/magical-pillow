@@ -12,8 +12,9 @@ keep it up to date when you change one. `README.md` has the feature list.
   `worklog/YYYY-MM-DD-<short-slug>.md` with the sections Problem, Solution, Results (if
   measured), Verification. Add a row to the index table in `worklog/README.md`, and give
   the note's path in your reply. `worklog/` is gitignored; never commit it.
-- Never commit `references/` (UI reference screenshots), `worklog/`, `.obsidian/` or
-  `*.mpillow` files. All are in `.gitignore`.
+- Never commit `references/` (UI reference screenshots), `image_samples/` (the user's
+  own photos, for testing filters), `worklog/`, `.obsidian/` or `*.mpillow` files. All are
+  in `.gitignore`.
 - Before building something large, make sure you understand what the user wants it for.
   A git-style branching undo history was built and then thrown away because "branches"
   meant something else (now: project branches, see below).
