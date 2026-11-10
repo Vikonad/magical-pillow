@@ -676,6 +676,30 @@ Notes on the Motion and Blur group:
   toward the center, or long thin diamonds along an angle. "Blur picture" first runs
   zoom blur or directional blur.
 
+Notes on the Special Stylization group:
+
+- 3D Anaglyph guesses depth (flat, bottom near, center near, bright near) and moves
+  each pixel left / right by offset × depth (`cv2.remap`; maps must be float32). Left
+  view → red (or green, or red + green), right view → the other channels.
+- Chromatic Aberration scales (lens) or shifts the R and B channels in opposite
+  directions; the lens style also softens towards the corners.
+- Vaporwave: gradient map + some of the picture's own colors, R/B split, a neon
+  perspective grid (lines to a vanishing point, cross lines closer together towards
+  the horizon), scan lines.
+- Retro 8-bit Pixels shrinks the premultiplied picture to `pixels` across, picks the
+  nearest palette color (optional 4×4 Bayer dither, spread ≈ the median gap between
+  palette colors), and scales back up with nearest neighbour. It is the one effect
+  here that changes alpha on purpose: alpha ≥ 50 % → opaque, else transparent (pixel
+  steps). Palettes have plain names (no product names).
+- Stencil thresholds a blurred brightness (`smoothness`) into 2 or 3 flat tones;
+  "Paper is Transparent" puts the coverage into alpha. Silhouette: dark parts → ink,
+  bright parts slightly brightened.
+- Double Exposure works on one layer, so the second shot is a copy of the picture
+  (mirrored, upside down or the same way; scaled, turned, moved). Blends: screen,
+  lighten, average, or "in the dark areas" (copy shown where the picture is dark).
+- Tilt-Shift: like Bokeh (two blur levels in linear light on a smaller copy) but the
+  sharp area is a band at an angle; then more saturation and an S-curve.
+
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters

@@ -2038,6 +2038,289 @@ def speed_lines(pim, style="Radial (focus lines)", count=120, center_x=50, cente
     return Image.fromarray((rgba + 0.5).astype(np.uint8), "RGBA")
 
 
+# --------------------------------------------------------------------------- special stylization
+
+ANAGLYPH_GLASSES = ["Red / cyan", "Red / cyan (gray)", "Green / magenta", "Amber / blue"]
+ANAGLYPH_DEPTH = ["Flat", "Bottom is near", "Center is near", "Bright is near"]
+
+
+def anaglyph(pim, glasses="Red / cyan", offset=1.0, depth="Bottom is near"):
+    """3D anaglyph: two views of the picture, slightly apart, one in red and one in cyan
+    (or other pairs) — seen through matching 3D glasses it pops out. A real 3D photo needs
+    two cameras; here the depth is guessed (`depth`): flat, the bottom of the picture
+    nearer (ground), the center nearer, or bright parts nearer. `offset` is % of the width."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, _, _ = _grid(w, h)
+        if depth == "Flat":
+            z = np.ones((h, w), np.float32)
+        elif depth == "Bottom is near":
+            z = ys / max(1, h - 1)
+        elif depth == "Center is near":
+            z = 1 - np.clip(np.sqrt((dx / (w / 2)) ** 2 + (dy / (h / 2)) ** 2) / np.sqrt(2), 0, 1)
+        else:
+            z = _gauss(_luma(a), max(1.0, min(w, h) / 200))
+        # near things move apart more; the far plane (z = 0) stays put, the rest pops out
+        s = w * offset / 100 / 2 * (z - (0 if depth == "Flat" else 0.3))
+        s = s.astype(np.float32)                                # cv2.remap needs float32 maps
+        left = cv2.remap(a, xs + s, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        right = cv2.remap(a, xs - s, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        out = np.empty_like(a)
+        if glasses == "Red / cyan (gray)":
+            out[..., 0] = _luma(left)
+            out[..., 1] = out[..., 2] = _luma(right)
+        elif glasses == "Red / cyan":
+            out[..., 0], out[..., 1:] = left[..., 0], right[..., 1:]
+        elif glasses == "Green / magenta":
+            out[..., 1] = left[..., 1]
+            out[..., 0], out[..., 2] = right[..., 0], right[..., 2]
+        else:                                                   # amber (red + green) / blue
+            out[..., :2], out[..., 2] = left[..., :2], right[..., 2]
+        return out
+    return _rgb_image(fn)(pim)
+
+
+ABERRATION_STYLES = ["Lens (radial)", "Shift"]
+
+
+def chromatic_aberration(pim, style="Lens (radial)", amount=30, angle=0, edge_blur=20, center_x=50, center_y=50):
+    """Chromatic aberration: the red, green and blue light don't land in the same place,
+    like a cheap or old lens — colored fringes along edges. "Lens": the fringes grow
+    towards the edges of the picture (red outwards, blue inwards), with optional
+    softness there. "Shift": the color channels slide apart along `angle`."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        out = np.empty_like(a)
+        if style == "Shift":
+            d = amount / 100 * min(w, h) * 0.01                  # 100 % = 1 % of the shorter side
+            t = np.radians(angle)
+            for ch, k in ((0, 1), (1, 0), (2, -1)):
+                m = np.float32([[1, 0, np.cos(t) * d * k], [0, 1, -np.sin(t) * d * k]])
+                out[..., ch] = _warp(np.ascontiguousarray(a[..., ch]), m, w, h)
+            return out
+        cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+        far = max(np.hypot(x - cx, y - cy) for x in (0, w - 1) for y in (0, h - 1))
+        sc = amount / 100 * 0.006 * min(w, h) / max(far, 1) * 1.5   # 100 % ≈ 1 % of the side at the corner
+        for ch, k in ((0, 1), (1, 0), (2, -1)):
+            m = cv2.getRotationMatrix2D((cx, cy), 0, 1 / (1 + sc * k))
+            out[..., ch] = _warp(np.ascontiguousarray(a[..., ch]), m, w, h)
+        if edge_blur:
+            _, _, dx, dy, _, _ = _grid(w, h, center_x, center_y)
+            t = _smoothstep(0.35, 1.0, np.sqrt(dx * dx + dy * dy) / max(far, 1))[..., None]
+            soft = _soft_blur(out, edge_blur / 100 * min(w, h) * 0.004 + 0.5)
+            out = out + (soft - out) * t
+        return out
+    return _rgb_image(fn)(pim)
+
+
+VAPOR_PALETTES = {
+    "Pink & cyan": ["#1b0b3a", "#7a1e8c", "#ff4fb3", "#7af0ff", "#fff1fb"],
+    "Purple & teal": ["#120a2e", "#4b1d78", "#b13dc4", "#2fd6c5", "#eafff9"],
+    "Sunset": ["#14082e", "#6a1b6e", "#ff3d7f", "#ff9e57", "#fff2c4"],
+}
+
+
+def vaporwave(pim, palette="Pink & cyan", amount=80, split=4, scan_lines=30, grid="Yes", horizon=62, glow=50):
+    """Vaporwave / synthwave: neon pink, purple and cyan colors, red/blue split edges,
+    scan lines like an old screen, and (optionally) a glowing perspective grid on the
+    lower part of the picture, running to the horizon (`horizon`, % from the top)."""
+    lut = io._gradient(VAPOR_PALETTES[palette], 1024)
+
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        unit = _unit(w, h)
+        mapped = io._map_luma(a, lut)
+        # keep a little of the picture's own colors, pushed towards the palette
+        out = _mix(a, mapped * 0.75 + a * 0.25 * (mapped / np.maximum(_luma(mapped)[..., None], 0.05)), amount)
+        out = np.clip(out, 0, 1)
+        if split:
+            s = split * unit
+            out[..., 0] = _warp(np.ascontiguousarray(out[..., 0]), np.float32([[1, 0, s], [0, 1, 0]]), w, h)
+            out[..., 2] = _warp(np.ascontiguousarray(out[..., 2]), np.float32([[1, 0, -s], [0, 1, 0]]), w, h)
+        if grid == "Yes":
+            hy = h * horizon / 100
+            layer = np.zeros((h, w), np.float32)
+            th = max(1, round(unit * 2))
+            vx = w / 2
+            # lines from the vanishing point to the bottom, evenly spaced along the bottom
+            for i in range(-30, 31):
+                x_bottom = vx + i * w / 12
+                cv2.line(layer, (round(vx * 16), round(hy * 16)), (round(x_bottom * 16), round((h + 2) * 16)), 1.0, th,
+                         cv2.LINE_AA, shift=4)
+            # cross lines: closer together towards the horizon (perspective 1/z)
+            for j in range(1, 16):
+                y = hy + (h - hy) * (j / 15) ** 2.2
+                cv2.line(layer, (0, round(y * 16)), (round(w * 16), round(y * 16)), 1.0, th, cv2.LINE_AA, shift=4)
+            fade = _smoothstep(hy, hy + (h - hy) * 0.35, np.arange(h, dtype=np.float32))[:, None]
+            layer *= fade
+            neon = _rgb01("#ff4fd8")
+            light = layer[..., None] * neon + _soft_blur(layer, unit * 6)[..., None] * neon * (glow / 100 * 2.5)
+            # darken under the grid a little, so it reads like a floor
+            out = out * (1 - 0.35 * fade[..., None])
+            out = _screen(out, light)
+        if scan_lines:
+            period = max(2.0, unit * 4)
+            ys = np.arange(h, dtype=np.float32)[:, None, None]
+            out = out * (1 - scan_lines / 100 * 0.3 * (0.5 + 0.5 * np.cos(ys * 2 * np.pi / period)))
+        return out
+    return _rgb_image(fn)(pim)
+
+
+RETRO_PALETTES = {
+    "Handheld green (4)": ["#0f380f", "#306230", "#8bac0f", "#9bbc0f"],
+    "Early PC (4)": ["#000000", "#55ffff", "#ff55ff", "#ffffff"],
+    "Home computer (16)": ["#000000", "#ffffff", "#813338", "#75cec8", "#8e3c97", "#56ac4d", "#2e2c9b", "#edf171",
+                           "#8e5029", "#553800", "#c46c71", "#4a4a4a", "#7b7b7b", "#a9ff9f", "#706deb", "#b2b2b2"],
+    "Fantasy console (16)": ["#000000", "#1d2b53", "#7e2553", "#008751", "#ab5236", "#5f574f", "#c2c3c7", "#fff1e8",
+                             "#ff004d", "#ffa300", "#ffec27", "#00e436", "#29adff", "#83769c", "#ff77a8", "#ffccaa"],
+    "Picture's own colors": None,
+}
+RETRO_DITHER = ["None", "Ordered"]
+_BAYER4 = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], np.float32) + 0.5) / 16 - 0.5
+
+
+def retro_pixels(pim, pixels=128, palette="Fantasy console (16)", colors=16, dither="Ordered"):
+    """Retro 8-bit look: the picture rebuilt from big square pixels (`pixels` across the
+    width) in a small palette, like an old game console or home computer. "Ordered"
+    dithering mixes neighbouring palette colors in a checker pattern for in-between
+    shades. Edges of transparent areas become hard pixel steps too."""
+    cv2 = _cv()
+    arr = np.asarray(pim.convert("RGBA").convert("RGBa"))
+    h, w = arr.shape[:2]
+    pw = int(np.clip(pixels, 1, w))
+    block = w / pw
+    ph = max(1, round(h / block))
+    small = cv2.resize(arr, (pw, ph), interpolation=cv2.INTER_AREA).astype(np.float32)
+    alpha = small[..., 3]
+    rgb = small[..., :3] / np.maximum(alpha, 1)[..., None]     # un-premultiply
+    rgb = np.clip(rgb, 0, 1)
+    stops = RETRO_PALETTES[palette]
+    if stops is None:
+        pal = _kmeans_palette(rgb, int(colors))
+    else:
+        pal = np.array([_rgb01(c) for c in stops], np.float32)
+    if dither == "Ordered":
+        # spread ≈ the typical gap between palette colors
+        gap = float(np.median(np.sort(np.sqrt(((pal[:, None] - pal[None]) ** 2).sum(-1)), 1)[:, 1]))
+        b = np.tile(_BAYER4, (ph // 4 + 1, pw // 4 + 1))[:ph, :pw]
+        rgb = rgb + b[..., None] * gap * 0.5
+    q = _nearest_color(rgb, pal)
+    out = np.empty((ph, pw, 4), np.uint8)
+    out[..., :3] = np.clip(q * 255 + 0.5, 0, 255)
+    out[..., 3] = np.where(alpha >= 0.5, 255, 0)
+    big = cv2.resize(out, (w, h), interpolation=cv2.INTER_NEAREST)
+    return Image.fromarray(big, "RGBA")
+
+
+STENCIL_STYLES = ["Stencil (2 tones)", "Stencil (3 tones)", "Silhouette"]
+STENCIL_PAPER = ["Color", "Transparent"]
+
+
+def stencil(pim, style="Stencil (2 tones)", threshold=50, smoothness=30, ink="#111111", paper_color="#f2efe6",
+            paper="Color"):
+    """Stencil / silhouette. "Stencil": the picture cut into flat areas of ink (2 or 3
+    tones), with smooth rounded shapes like a spray-paint stencil (`smoothness`).
+    "Silhouette": the dark parts become solid ink in front of the picture's bright
+    parts, like a figure against a sunset. Paper can be transparent (stencil only)."""
+    def fn(a):
+        h, w = a.shape[:2]
+        sig = smoothness / 100 * min(w, h) * 0.006 + 0.5
+        lum = _gauss(_luma(a), sig)
+        t = threshold / 100
+        edge = 0.015                                            # a thin soft edge (in brightness)
+        ink_c, paper_c = _rgb01(ink), _rgb01(paper_color)
+        if style == "Silhouette":
+            m = 1 - _smoothstep(t - 0.02, t + 0.02, lum)
+            bright = np.clip(a * 1.15 + 0.05, 0, 1)            # what is behind glows a little
+            return bright * (1 - m[..., None]) + ink_c * m[..., None], None
+        if style == "Stencil (3 tones)":
+            t1, t2 = t * 0.6, min(0.98, t + (1 - t) * 0.4)
+            m1 = 1 - _smoothstep(t1 - edge, t1 + edge, lum)
+            m2 = 1 - _smoothstep(t2 - edge, t2 + edge, lum)
+            col = ink_c * 0.55 + paper_c * 0.45                  # the middle tone
+            out = paper_c * (1 - m2[..., None]) + col * (m2 - m1)[..., None] + ink_c * m1[..., None]
+            return out, np.clip(m2, 0, 1)
+        m = 1 - _smoothstep(t - edge, t + edge, lum)
+        return paper_c * (1 - m[..., None]) + ink_c * m[..., None], m
+
+    rgb, a = io._split_alpha(pim)
+    out, cover = fn(np.asarray(rgb).astype(np.float32) / 255)
+    im = Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGB")
+    if paper == "Transparent" and cover is not None:
+        a = Image.fromarray((np.asarray(a).astype(np.float32) * cover + 0.5).astype(np.uint8), "L")
+    im.putalpha(a)
+    return im
+
+
+EXPOSURE_COPIES = ["Mirrored", "Upside down", "Same way"]
+EXPOSURE_BLENDS = ["Screen", "Lighten", "In the dark areas", "Average"]
+
+
+def double_exposure(pim, copy="Mirrored", scale=130, rotation=0, offset_x=0, offset_y=0, blend="Screen", amount=70):
+    """Double exposure: a second shot on the same film over the first. The second
+    picture is a copy of this one — mirrored, upside down or the same way, bigger or
+    smaller (`scale` %), turned and moved. "Screen" and "Lighten" add the light of both
+    shots like film; "In the dark areas" puts the copy only inside the dark parts of the
+    picture (the classic portrait-filled-with-a-landscape look)."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        src = a[:, ::-1] if copy == "Mirrored" else a[::-1] if copy == "Upside down" else a
+        cx, cy = (w - 1) / 2, (h - 1) / 2
+        m = cv2.getRotationMatrix2D((cx, cy), rotation, scale / 100)
+        m[0, 2] += offset_x / 100 * w
+        m[1, 2] += offset_y / 100 * h
+        b = cv2.warpAffine(np.ascontiguousarray(src), m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        k = amount / 100
+        if blend == "Screen":
+            out = _screen(a, b * k)
+        elif blend == "Lighten":
+            out = np.maximum(a, a + (b - a) * k)
+        elif blend == "Average":
+            out = a + (b - a) * k * 0.5
+        else:
+            dark = 1 - _smoothstep(0.15, 0.85, _gauss(_luma(a), max(1.0, min(w, h) / 300)))
+            out = a + (_screen(a * 0.3, b) - a) * (dark * k)[..., None]
+        return out
+    return _rgb_image(fn)(pim)
+
+
+def tilt_shift(pim, position=55, width=20, transition=25, angle=0, blur=1.5, saturation=30, contrast=20):
+    """Tilt-shift miniature: a sharp band across the picture (`position` % from the top,
+    `width` % of the height, turned by `angle`) with lens blur growing away from it, plus
+    stronger colors and contrast — a real street then looks like a tiny model. Works best
+    on photos taken from high up."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        r = max(1.0, min(w, h) * blur / 100)
+        f = max(1.0, r / 14)
+        sw, sh = max(1, round(w / f)), max(1, round(h / f))
+        lin = a ** 2.2
+        lin = lin * (1 + 1.5 * _smoothstep(0.75, 1.0, _luma(a)) ** 2)[..., None]   # small bright bokeh
+        small = cv2.resize(lin, (sw, sh), interpolation=cv2.INTER_AREA)
+        levels = []
+        for frac in (0.4, 1.0):
+            b = cv2.filter2D(small, -1, _kernel_shape(r * frac / f, "Circle"), borderType=cv2.BORDER_REFLECT)
+            levels.append(np.clip(_upscale(b, w, h), 0, None) ** (1 / 2.2))
+        # distance from the band's middle line, in % of the height
+        _, _, dx, dy, _, _ = _grid(w, h, 50, position)
+        t = np.radians(angle)
+        d = np.abs(-dx * np.float32(np.sin(t)) + dy * np.float32(np.cos(t))) / max(1, h) * 100
+        tt = _smoothstep(width / 2, width / 2 + 2 + transition, d)[..., None]
+        near, far = np.clip(tt * 2, 0, 1), np.clip(tt * 2 - 1, 0, 1)
+        out = (a * (1 - near) + levels[0] * near) * (1 - far) + levels[1] * far
+        # toy-like colors: more saturation and an S-curve
+        lum = _luma(out)[..., None]
+        out = lum + (out - lum) * (1 + saturation / 100)
+        out = np.clip(out, 0, 1)
+        return out + (_smoothstep(0, 1, out) - out) * (contrast / 100)
+    return _rgb_image(fn)(pim)
+
+
 # --------------------------------------------------------------------------- registry
 # name: (function, parameter specs) — specs as in widgets.ParamSliders.
 EFFECTS = {
@@ -2190,6 +2473,34 @@ EFFECTS = {
                                   ("center_y", "Center Y %", 0, 100, 50, 1), ("clear", "Clear center %", 0, 150, 35, 1),
                                   ("thickness", "Thickness %", 10, 400, 100, 5), ("angle", "Parallel: angle °", -180, 180, 0, 1),
                                   ("color", "Color", "color", "#000000"), ("blur", "Blur picture %", 0, 100, 0, 1)]),
+    # Special Stylization
+    "3D Anaglyph": (anaglyph, [("glasses", "Glasses", "choice", ANAGLYPH_GLASSES, "Red / cyan"),
+                               ("offset", "Offset %", 0.1, 5.0, 1.0, 0.1), ("depth", "Depth", "choice", ANAGLYPH_DEPTH, "Bottom is near")]),
+    "Chromatic Aberration": (chromatic_aberration, [("style", "Style", "choice", ABERRATION_STYLES, "Lens (radial)"),
+                                                    ("amount", "Amount %", 0, 300, 30, 1), ("angle", "Shift angle °", -180, 180, 0, 1),
+                                                    ("edge_blur", "Soft edges %", 0, 100, 20, 1),
+                                                    ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1)]),
+    "Vaporwave": (vaporwave, [("palette", "Colors", "choice", list(VAPOR_PALETTES), "Pink & cyan"),
+                              ("amount", "Color amount %", 0, 100, 80, 1), ("split", "Color split", 0, 20, 4, 1),
+                              ("scan_lines", "Scan lines %", 0, 100, 30, 1), ("grid", "Neon grid", "choice", ["Yes", "No"], "Yes"),
+                              ("horizon", "Horizon %", 10, 95, 62, 1), ("glow", "Grid glow %", 0, 100, 50, 1)]),
+    "Retro 8-bit Pixels": (retro_pixels, [("pixels", "Pixels across", 16, 640, 128, 1),
+                                          ("palette", "Palette", "choice", list(RETRO_PALETTES), "Fantasy console (16)"),
+                                          ("colors", "Own colors: count", 2, 64, 16, 1),
+                                          ("dither", "Dithering", "choice", RETRO_DITHER, "Ordered")]),
+    "Stencil / Silhouette": (stencil, [("style", "Style", "choice", STENCIL_STYLES, "Stencil (2 tones)"),
+                                       ("threshold", "Threshold %", 1, 99, 50, 1), ("smoothness", "Smoothness %", 0, 100, 30, 1),
+                                       ("ink", "Ink", "color", "#111111"), ("paper_color", "Paper", "color", "#f2efe6"),
+                                       ("paper", "Paper is", "choice", STENCIL_PAPER, "Color")]),
+    "Double Exposure": (double_exposure, [("copy", "Second shot", "choice", EXPOSURE_COPIES, "Mirrored"),
+                                          ("scale", "Scale %", 25, 400, 130, 1), ("rotation", "Rotation °", -180, 180, 0, 1),
+                                          ("offset_x", "Move X %", -100, 100, 0, 1), ("offset_y", "Move Y %", -100, 100, 0, 1),
+                                          ("blend", "Blend", "choice", EXPOSURE_BLENDS, "Screen"),
+                                          ("amount", "Amount %", 0, 100, 70, 1)]),
+    "Tilt-Shift Miniature": (tilt_shift, [("position", "Sharp band at %", 0, 100, 55, 1), ("width", "Band width %", 0, 100, 20, 1),
+                                          ("transition", "Transition %", 0, 100, 25, 1), ("angle", "Angle °", -90, 90, 0, 1),
+                                          ("blur", "Blur %", 0.2, 10.0, 1.5, 0.1), ("saturation", "Saturation %", 0, 100, 30, 1),
+                                          ("contrast", "Contrast %", 0, 100, 20, 1)]),
     # Older effects (until their groups replace them)
     "Pixelate": (io.pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (io.add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -2210,4 +2521,6 @@ EFFECT_GROUPS = {
     "Color Effects": ["Gradient Map Coloring", "Duotone / Tritone", "Infrared Simulation", "Thermal Camera",
                       "Night Vision", "Sepia Variants", "Psychedelic Colors", "Color Shift Cycling"],
     "Motion and Blur": ["Zoom Blur", "Spin Blur", "Directional Motion Blur", "Trails Effect", "Speed Lines"],
+    "Special Stylization": ["3D Anaglyph", "Chromatic Aberration", "Vaporwave", "Retro 8-bit Pixels",
+                            "Stencil / Silhouette", "Double Exposure", "Tilt-Shift Miniature"],
 }
