@@ -480,6 +480,23 @@ Notes on the Morphological Filters:
   Sobel edge strength only where it is the largest across the edge (non-maximum
   suppression, Canny's thinning step), with a Threshold. Output is gray, 1 px wide lines.
 
+Notes on the Artistic Color Filters:
+
+- Every look is **data** (`LOOKS`, `PHOTO_LOOKS`): tone curves per channel (`"rgb"` first,
+  then `"r"`/`"g"`/`"b"`, as (in, out) points), saturation, split toning (a tint for the
+  shadows and one for the highlights, weighted (1 − L)² and L²) and fade (lifted blacks).
+  `_apply_look(look, amount)` applies any of them; Amount mixes with the original, so
+  Amount 0 gives back exactly the same pixels.
+- Speed: the input is 8-bit, so the whole curve chain is worked out once for the 256
+  levels (a 256×3 table) and pixels are looked up in it. `np.interp` per pixel took
+  2–4 s on 4000×3000; the table takes ~0.7 s for the whole look.
+- `_curve_lut` draws straight lines between the points and smooths them a little (exact
+  ends, never decreasing for increasing points).
+- To add a look: add an entry to `PHOTO_LOOKS` (it appears in the Photo Looks drop-down)
+  or to `LOOKS` with a small wrapper function and a `FILTERS` entry.
+- "Photo Looks" is the user's "Instagram-like filters": presets in that spirit, with our
+  own names (no brand or Instagram filter names in the app).
+
 Notes on the Color and Tone filters:
 
 - Sepia Tone, Multitone and False Color Mapping all turn each pixel's brightness into an

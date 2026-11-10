@@ -887,6 +887,132 @@ def edge_thinning(pim, threshold=20, strength=100, look="White on black"):
     return _gray_spatial(fn)(pim)
 
 
+# --------------------------------------------------------------------------- artistic looks
+# Every look is data: tone curves per channel, saturation, split toning and fade. One
+# function (`_apply_look`) applies any look; Amount mixes the result with the original.
+#
+#   curves:     {"rgb"|"r"|"g"|"b": [(in, out), …]} in 0..1 (rgb applies to all three first)
+#   saturation: 1 = unchanged, 0 = gray
+#   shadows / highlights: "#rrggbb" tint and its strength 0..1 (split toning)
+#   fade:       0..1, lifts the blacks (milky, faded print)
+
+def _curve_lut(points, n=1024):
+    """Smooth curve through (in, out) points as an n-entry table: straight lines between
+    the points, then a light smoothing so there are no corners; ends kept exact."""
+    pts = sorted(points)
+    if pts[0][0] > 0:
+        pts.insert(0, (0.0, pts[0][1] if pts[0][0] < 0.05 else 0.0))
+    if pts[-1][0] < 1:
+        pts.append((1.0, pts[-1][1] if pts[-1][0] > 0.95 else 1.0))
+    x = np.linspace(0, 1, n)
+    y = np.interp(x, [p[0] for p in pts], [p[1] for p in pts])
+    k = np.exp(-np.linspace(-2, 2, 41) ** 2)
+    k /= k.sum()
+    pad = len(k) // 2
+    sm = np.convolve(np.pad(y, pad, mode="edge"), k, mode="valid")
+    sm[0], sm[-1] = y[0], y[-1]
+    return sm.astype(np.float32)
+
+
+def _apply_look(look, amount):
+    t = amount / 100
+    # The curves only depend on the input level, and the input is 8-bit, so the whole
+    # curve chain ("rgb" then "r"/"g"/"b") is worked out once for the 256 levels: a
+    # 256×3 table. Looking pixels up in it is much faster than np.interp per pixel
+    # (2–4 s → well under 1 s on 4000×3000).
+    x = np.linspace(0, 1, 1024, dtype=np.float32)
+    levels = np.linspace(0, 1, 256, dtype=np.float32)
+    curves = look.get("curves", {})
+    base = np.interp(levels, x, _curve_lut(curves["rgb"])) if "rgb" in curves else levels
+    table = np.stack([np.interp(base, x, _curve_lut(curves[c])) if c in curves else base for c in "rgb"],
+                     axis=1).astype(np.float32)          # table[level, channel]
+    has_curves = bool(curves)
+    sat = look.get("saturation", 1.0)
+    tints = [(_rgb01(c) - 0.5, s) for c, s in (look.get("shadows", ("#808080", 0)), look.get("highlights", ("#808080", 0)))]
+    fade = look.get("fade", 0.0)
+    chan = np.arange(3)
+
+    def fn(a):
+        out = a
+        if has_curves:
+            idx = (a * 255 + 0.5).astype(np.intp)          # a came from 8-bit values: exact
+            out = table[idx, chan]
+        if sat != 1.0:
+            lum = _luma(out)[..., None]
+            out = lum + (out - lum) * sat
+        if tints[0][1] or tints[1][1]:
+            lum = np.clip(_luma(out), 0, 1)[..., None]
+            out = out + tints[0][0] * tints[0][1] * (1 - lum) ** 2 + tints[1][0] * tints[1][1] * lum ** 2
+        if fade:
+            out = fade * 0.25 + out * (1 - fade * 0.25)   # blacks lift to at most 25 % gray
+        return a + (out - a) * t
+    return _rgb_float(fn)
+
+
+_S_CURVE = [(0, 0), (0.25, 0.2), (0.5, 0.5), (0.75, 0.8), (1, 1)]
+
+LOOKS = {
+    "Vintage": {"curves": {"rgb": [(0, 0.06), (0.25, 0.27), (0.75, 0.74), (1, 0.94)], "b": [(0, 0.12), (1, 0.86)]},
+                "saturation": 0.75, "shadows": ("#4a6a50", 0.25), "highlights": ("#ffd890", 0.35)},
+    "Warm": {"curves": {"r": [(0, 0), (0.5, 0.55), (1, 1)], "b": [(0, 0), (0.5, 0.44), (1, 0.96)]},
+             "saturation": 1.08, "highlights": ("#ffc070", 0.3)},
+    "Cold": {"curves": {"r": [(0, 0), (0.5, 0.45), (1, 0.97)], "b": [(0, 0.03), (0.5, 0.56), (1, 1)]},
+             "saturation": 0.9, "shadows": ("#305a9a", 0.35)},
+    "Teal-orange": {"curves": {"rgb": _S_CURVE}, "saturation": 1.1,
+                    "shadows": ("#00a0a8", 0.55), "highlights": ("#ff9a40", 0.45)},
+    "Cross-processing": {"curves": {"r": [(0, 0), (0.25, 0.15), (0.5, 0.52), (0.75, 0.88), (1, 1)],
+                                    "g": [(0, 0), (0.25, 0.2), (0.5, 0.55), (0.75, 0.85), (1, 1)],
+                                    "b": [(0, 0.2), (0.5, 0.45), (1, 0.75)]},
+                         "saturation": 1.2, "highlights": ("#f0ff90", 0.25)},
+}
+
+# "Photo Looks": presets in the spirit of social-media photo filters (own names).
+PHOTO_LOOKS = {
+    "Bright & Airy": {"curves": {"rgb": [(0, 0.05), (0.5, 0.6), (1, 1)]}, "saturation": 0.9,
+                      "highlights": ("#fff4e6", 0.3), "fade": 0.2},
+    "Golden Hour": {"curves": {"rgb": [(0, 0), (0.5, 0.53), (1, 1)], "r": [(0, 0), (0.5, 0.56), (1, 1)],
+                               "b": [(0, 0), (0.5, 0.42), (1, 0.9)]},
+                    "saturation": 1.15, "highlights": ("#ffb050", 0.4), "shadows": ("#8a5030", 0.2)},
+    "Faded Film": {"curves": {"rgb": [(0, 0.1), (0.3, 0.32), (0.7, 0.7), (1, 0.92)]}, "saturation": 0.7,
+                   "shadows": ("#3a5070", 0.25), "highlights": ("#f5e0b0", 0.2), "fade": 0.3},
+    "Moody": {"curves": {"rgb": [(0, 0), (0.3, 0.22), (0.7, 0.68), (1, 0.92)]}, "saturation": 0.75,
+              "shadows": ("#1a3a4a", 0.45), "highlights": ("#d0c0a0", 0.15)},
+    "Pastel": {"curves": {"rgb": [(0, 0.15), (0.5, 0.62), (1, 1)]}, "saturation": 0.65,
+               "shadows": ("#a080c0", 0.25), "highlights": ("#ffd0e0", 0.3), "fade": 0.25},
+    "Classic B&W": {"curves": {"rgb": _S_CURVE}, "saturation": 0.0},
+}
+
+
+def vintage_tone(pim, amount=70, fade=30):
+    """Old-print look: faded blacks, softer colors, yellowed highlights, greenish shadows."""
+    return _apply_look(dict(LOOKS["Vintage"], fade=fade / 100), amount)(pim)
+
+
+def warm_tone(pim, amount=60):
+    """Warmer, golden colors (more red/orange, less blue), warm highlights."""
+    return _apply_look(LOOKS["Warm"], amount)(pim)
+
+
+def cold_tone(pim, amount=60):
+    """Cooler colors (more blue/cyan, less red), slightly muted, blue shadows."""
+    return _apply_look(LOOKS["Cold"], amount)(pim)
+
+
+def photo_look(pim, look="Golden Hour", amount=80):
+    """One of the PHOTO_LOOKS presets, mixed with the original by `amount`."""
+    return _apply_look(PHOTO_LOOKS[look], amount)(pim)
+
+
+def teal_orange(pim, amount=60):
+    """Film-poster grading: teal shadows, orange highlights and skin, a bit more contrast."""
+    return _apply_look(LOOKS["Teal-orange"], amount)(pim)
+
+
+def cross_process(pim, amount=70):
+    """Cross-processed film: contrasty reds and greens, flat lifted blues, yellow-green cast."""
+    return _apply_look(LOOKS["Cross-processing"], amount)(pim)
+
+
 # --------------------------------------------------------------------------- color and tone
 def _rgb01(hex_color: str) -> np.ndarray:
     """"#rrggbb" -> float32 [r, g, b] in 0..1."""
@@ -1160,6 +1286,14 @@ FILTERS = {
     "Edge Thinning": (edge_thinning, [("threshold", "Threshold", 0, 255, 20, 1), ("strength", "Strength %", 10, 500, 100, 5),
                                       ("look", "Look", "choice", EDGE_LOOKS, "White on black")]),
     "Skeletonization": (skeletonize, _BINARY_SPECS),
+    # Artistic Color Filters
+    "Vintage Tone": (vintage_tone, [("amount", "Amount %", 0, 100, 70, 1), ("fade", "Fade %", 0, 100, 30, 1)]),
+    "Warm Tone": (warm_tone, [("amount", "Amount %", 0, 100, 60, 1)]),
+    "Cold Tone": (cold_tone, [("amount", "Amount %", 0, 100, 60, 1)]),
+    "Photo Looks": (photo_look, [("look", "Look", "choice", list(PHOTO_LOOKS), "Golden Hour"),
+                                 ("amount", "Amount %", 0, 100, 80, 1)]),
+    "Cinematic Teal-Orange": (teal_orange, [("amount", "Amount %", 0, 100, 60, 1)]),
+    "Cross-Processing": (cross_process, [("amount", "Amount %", 0, 100, 70, 1)]),
     "Smooth": (smooth, []),
     "Median Blur": (median_blur, [("size", "Size", 3, 31, 5, 2)]),
     "Bilateral Blur": (bilateral_blur, [("radius", "Radius", 1, 15, 5, 1), ("edges", "Edge keeping", 1, 150, 50, 1)]),
@@ -1212,6 +1346,8 @@ FILTER_GROUPS = {
     "Edge Detections": ["Sobel", "Scharr", "Canny", "Prewitt", "Roberts", "Laplacian of Gaussian", "Sketch Edges"],
     "Noise Filters": ["Gaussian Noise", "Salt-and-Pepper Noise", "Speckle Noise", "Remove Noise", "Grain Simulation"],
     "Morphological Filters": ["Erosion", "Dilation", "Opening", "Closing", "Edge Thinning", "Skeletonization"],
+    "Artistic Color Filters": ["Vintage Tone", "Warm Tone", "Cold Tone", "Photo Looks", "Cinematic Teal-Orange",
+                               "Cross-Processing"],
 }
 
 EFFECTS = {

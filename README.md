@@ -23,17 +23,23 @@ Requires Python 3.10+.
 - **Layers**: add, delete, duplicate, reorder, rename, hide, opacity, merge down, flatten
 - **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, pan
 - Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
-- **Filters** (basic adjustments like brightness, gamma, color balance, exposure and white
-  balance; color and tone filters like multitone, dithering, colorize, color replacement,
-  color isolation and false color; Gaussian, median, bilateral, motion, lens, radial and
-  box blur; sharpen, unsharp mask, high pass, Laplacian sharpening and clarity; Sobel,
-  Scharr, Canny, Prewitt, Roberts, Laplacian of Gaussian and sketch edges; Gaussian,
-  salt-and-pepper and speckle noise, noise removal and film grain; erosion, dilation,
-  opening, closing, edge thinning and skeletonization; …)
-  and **effects** (pixelate,
-  noise, vignette), sorted
-  into groups, with sliders, reset and an optional live preview. They run in the
-  background, so the window stays smooth, and apply only to the selection if there is one
+- **Filters** (65), in groups, each with its own settings, Reset and an optional live preview.
+  They run in the background, so the window stays smooth, and apply only to the selection
+  if there is one:
+  - *Quick Adjustments*: auto contrast, equalize, grayscale, invert, sepia
+  - *Basic Adjustments*: brightness, contrast, saturation, hue, gamma, color balance,
+    exposure, white balance (auto and manual), highlights, temperature
+  - *Color and Tone*: sepia tone, multitone, solarize, posterize, threshold, dithering,
+    colorize, color replacement, color isolation, false color
+  - *Blurs*: Gaussian, median, bilateral, motion, lens (bokeh), radial (zoom/spin), box
+  - *Sharpening*: sharpen, unsharp mask, high pass, Laplacian, clarity
+  - *Edge Detections*: Sobel, Scharr, Canny, Prewitt, Roberts, Laplacian of Gaussian, sketch
+  - *Noise*: Gaussian, salt-and-pepper, speckle, noise removal, film grain
+  - *Morphological*: erosion, dilation, opening, closing, edge thinning, skeletonization
+  - *Artistic Color*: vintage, warm, cold, photo looks, cinematic teal-orange,
+    cross-processing
+  - *Other*: smooth, find edges, emboss, contour
+- **Effects**: pixelate, add noise, vignette
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer
 - **Branches**: keep variations of a design in one project file, e.g. an Instagram post plus
