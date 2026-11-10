@@ -658,6 +658,24 @@ Notes on the Color Effects group:
   pixel's brightness, so the picture stays readable.
 - Thermal and night vision add seeded sensor noise.
 
+Notes on the Motion and Blur group:
+
+- They move pixels, so they work on premultiplied RGBA (as float, `_premul_float`) and
+  transparency moves too.
+- Zoom, spin and even directional blur use "doubling": average the picture with a copy
+  moved by half the full move, then the result with a copy moved by a quarter, and so
+  on. n passes give 2^n evenly spread copies for n warps (`_passes`: copies < 1 px
+  apart, at most 10 passes). A first warp by minus half the move centers the spread.
+- `_streak_light` brightens highlights before the blur, so lights become streaks.
+  `_sharp_center` blends the original back in a soft circle (zoom / spin).
+- The "Fading trail" motion blur is one convolution with a one-sided line kernel that
+  fades out (samples splatted bilinearly). 48 separate warps took 3.4 s; this takes 1.1 s.
+- Trails: shifted copies with weight k^i, combined by Mix (weighted average), Lighten,
+  Darken, or Behind (each copy goes under what is already there, for cut-outs).
+- Speed lines are filled polygons (`cv2.fillPoly`, anti-aliased) from the seed: wedges
+  toward the center, or long thin diamonds along an angle. "Blur picture" first runs
+  zoom blur or directional blur.
+
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters

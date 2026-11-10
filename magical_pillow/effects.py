@@ -1827,6 +1827,217 @@ def color_cycle(pim, mode="Across the picture", cycles=1.0, angle=0, offset=0, c
     return _rgb_image(fn)(pim)
 
 
+# --------------------------------------------------------------------------- motion and blur
+# These move pixels, so (like distortions) they work on premultiplied RGBA and move the
+# transparency too. Even blurs use "doubling": average the picture with a copy moved by
+# half the full move, then the result with a copy moved by a quarter, and so on — after
+# n passes that is 2^n evenly spread copies for the price of n warps.
+
+def _warp(x, m, w, h):
+    cv2 = _cv()
+    return cv2.warpAffine(x, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _passes(move):
+    """Doubling passes needed so neighbouring copies are < 1 px apart (2..10)."""
+    return int(np.clip(np.ceil(np.log2(max(2.0, move))), 2, 10))
+
+
+def _streak_light(f, highlights):
+    """Brighten the highlights before a motion blur, so lights turn into bright streaks
+    instead of fading into the blur (like a long exposure). f: float premultiplied RGBA."""
+    if highlights <= 0:
+        return f
+    lum = _luma(f[..., :3]) / np.maximum(f[..., 3], 1)
+    boost = 1 + highlights / 100 * 3 * _smoothstep(0.7, 1.0, lum)
+    f = f.copy()
+    f[..., :3] *= boost[..., None]
+    return f
+
+
+def _premul_float(fn):
+    """Run fn(f: float32 premultiplied RGBA, 0..255) -> same; clipped so color ≤ alpha."""
+    def run(a):
+        out = fn(a.astype(np.float32))
+        np.clip(out, 0, 255, out=out)
+        np.minimum(out[..., :3], out[..., 3:4], out=out[..., :3])
+        return (out + 0.5).astype(np.uint8)
+    return io._premultiplied(run)
+
+
+def _sharp_center(orig, out, w, h, center_x, center_y, clear):
+    """Put the original back in a soft circle (`clear` % of the shorter side) around the
+    center: the subject stays sharp, the blur grows outside it."""
+    if clear <= 0:
+        return out
+    _, _, dx, dy, _, _ = _grid(w, h, center_x, center_y)
+    r = np.sqrt(dx * dx + dy * dy) / max(1.0, min(w, h) * clear / 100)
+    t = _smoothstep(0.6, 1.4, r)[..., None]
+    return orig + (out - orig) * t
+
+
+def zoom_blur(pim, amount=20, center_x=50, center_y=50, clear=0, highlights=30):
+    """Zoom blur: streaks rushing out from (center X, center Y), as if the camera zoomed
+    during the photo — a feeling of speed towards the subject. `clear` keeps a sharp
+    circle around the center; `highlights` turns lights into bright streaks."""
+    def fn(f):
+        h, w = f.shape[:2]
+        cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+        S = 1 + amount / 100
+        far = max(np.hypot(x - cx, y - cy) for x in (0, w - 1) for y in (0, h - 1))
+        n = _passes(far * (S - 1))
+        src = _streak_light(f, highlights)
+        # start at the smallest zoom, S^-1/2, so the copies spread evenly around 1
+        out = _warp(src, _cv().getRotationMatrix2D((cx, cy), 0, S ** -0.5), w, h)
+        for k in range(1, n + 1):
+            m = _cv().getRotationMatrix2D((cx, cy), 0, S ** (1 / 2 ** k))
+            out = (out + _warp(out, m, w, h)) * 0.5
+        return _sharp_center(f, out, w, h, center_x, center_y, clear)
+    return _premul_float(fn)(pim)
+
+
+def spin_blur(pim, angle=15, center_x=50, center_y=50, clear=0, highlights=30):
+    """Spin blur: circular streaks around (center X, center Y), like a spinning wheel or
+    a camera turned during the photo. `angle` is how far it turned, in degrees."""
+    def fn(f):
+        h, w = f.shape[:2]
+        cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+        far = max(np.hypot(x - cx, y - cy) for x in (0, w - 1) for y in (0, h - 1))
+        n = _passes(far * np.radians(abs(angle)))
+        src = _streak_light(f, highlights)
+        out = _warp(src, _cv().getRotationMatrix2D((cx, cy), -angle / 2, 1), w, h)
+        for k in range(1, n + 1):
+            out = (out + _warp(out, _cv().getRotationMatrix2D((cx, cy), angle / 2 ** k, 1), w, h)) * 0.5
+        return _sharp_center(f, out, w, h, center_x, center_y, clear)
+    return _premul_float(fn)(pim)
+
+
+MOTION_STYLES = ["Even", "Fading trail"]
+
+
+def directional_blur(pim, distance=5.0, angle=0, style="Even", highlights=30):
+    """Directional motion blur: everything smeared along one direction (`angle`), like a
+    panning camera or a fast car. `distance` is % of the shorter side. "Fading trail"
+    smears only backwards and fades out, so the leading edge stays clearer."""
+    def fn(f):
+        h, w = f.shape[:2]
+        d = min(w, h) * distance / 100
+        t = np.radians(angle)
+        ux, uy = np.cos(t), -np.sin(t)                         # image y points down
+        src = _streak_light(f, highlights)
+        if style == "Even":
+            n = _passes(d)
+            out = _warp(src, np.float32([[1, 0, -ux * d / 2], [0, 1, -uy * d / 2]]), w, h)
+            for k in range(1, n + 1):
+                s = d / 2 ** k
+                out = (out + _warp(out, np.float32([[1, 0, ux * s], [0, 1, uy * s]]), w, h)) * 0.5
+            return out
+        # Fading: each pixel averages the pixels behind it (against the motion), the far
+        # ones weaker — one convolution with a one-sided line that fades out. The line
+        # is drawn sample by sample, each spread over 4 pixels (bilinear), so it's smooth.
+        cv2 = _cv()
+        r = int(np.ceil(d)) + 1
+        k = np.zeros((2 * r + 1, 2 * r + 1), np.float32)
+        for s in np.linspace(0, d, max(2, int(d * 3))):
+            x, y = r + ux * s, r + uy * s
+            x0, y0 = int(np.floor(x)), int(np.floor(y))
+            fx, fy = x - x0, y - y0
+            wt = np.exp(-3 * s / max(d, 1e-3))
+            k[y0, x0] += wt * (1 - fx) * (1 - fy)
+            k[y0, x0 + 1] += wt * fx * (1 - fy)
+            k[y0 + 1, x0] += wt * (1 - fx) * fy
+            k[y0 + 1, x0 + 1] += wt * fx * fy
+        return cv2.filter2D(src, -1, k / k.sum(), borderType=cv2.BORDER_REPLICATE)
+    return _premul_float(fn)(pim)
+
+
+TRAIL_BLENDS = ["Mix", "Lighten", "Darken", "Behind (cut-outs)"]
+
+
+def trails(pim, copies=6, spacing=4.0, angle=180, fade=50, blend="Mix"):
+    """Trails / echoes: fading copies of the picture follow behind it, like a fast
+    movement caught by a strobe. `spacing` is % of the shorter side between copies;
+    `angle` is where the trail goes. "Lighten" keeps bright subjects on a dark
+    background, "Darken" the opposite; "Behind" puts the copies behind a cut-out
+    subject on a transparent layer."""
+    def fn(f):
+        h, w = f.shape[:2]
+        step = min(w, h) * spacing / 100
+        t = np.radians(angle)
+        ux, uy = np.cos(t), -np.sin(t)
+        k = 1 - fade / 100 * 0.9                                # each copy is k times as strong
+        out = f.copy()
+        total = 1.0
+        for i in range(1, int(copies) + 1):
+            c = _warp(f, np.float32([[1, 0, ux * step * i], [0, 1, uy * step * i]]), w, h)
+            wt = k ** i
+            if blend == "Mix":
+                out += c * wt
+                total += wt
+            elif blend == "Lighten":
+                np.maximum(out, c * wt, out=out)
+            elif blend == "Darken":
+                faded = c.copy()
+                faded[..., :3] += (faded[..., 3:4] - faded[..., :3]) * (1 - wt)   # fade towards white
+                np.minimum(out, faded, out=out)
+            else:                                               # the copy goes under what is there
+                out += c * wt * (1 - out[..., 3:4] / 255)
+        return out / total
+    return _premul_float(fn)(pim)
+
+
+SPEED_STYLES = ["Radial (focus lines)", "Parallel"]
+
+
+def speed_lines(pim, style="Radial (focus lines)", count=120, center_x=50, center_y=50, clear=35, thickness=100,
+                angle=0, color="#000000", blur=0, seed=None):
+    """Manga / comic speed lines. "Radial": thin wedges pointing at the center, leaving a
+    clear area (`clear`, % of the shorter side) around the subject — "focus lines".
+    "Parallel": tapered streaks along `angle`, for something rushing past. `blur` also
+    smears the picture (a zoom blur, or a blur along the lines)."""
+    if blur > 0:
+        if style.startswith("Radial"):
+            pim = zoom_blur(pim, amount=blur / 2, center_x=center_x, center_y=center_y, clear=clear, highlights=0)
+        else:
+            pim = directional_blur(pim, distance=blur / 10, angle=angle, highlights=0)
+    cv2 = _cv()
+    rng = np.random.default_rng(seed)
+    rgba = np.asarray(pim.convert("RGBA")).astype(np.float32)
+    h, w = rgba.shape[:2]
+    unit = _unit(w, h)
+    polys = []
+    if style.startswith("Radial"):
+        cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+        far = max(np.hypot(x - cx, y - cy) for x in (0, w - 1) for y in (0, h - 1)) * 1.05 + 2
+        r0 = max(1.0, min(w, h) * clear / 100 / 2)
+        for _ in range(max(1, int(count))):
+            a = rng.uniform(0, 2 * np.pi)
+            start = r0 * rng.uniform(0.9, 1.8)
+            half = rng.uniform(0.15, 1.0) * 2.5 * unit * thickness / 100 / far   # wedge half-angle
+            polys.append(np.array([(cx + np.cos(a) * start, cy + np.sin(a) * start),
+                                   (cx + np.cos(a - half) * far, cy + np.sin(a - half) * far),
+                                   (cx + np.cos(a + half) * far, cy + np.sin(a + half) * far)]))
+    else:
+        t = np.radians(angle)
+        ux, uy = np.cos(t), -np.sin(t)
+        L = float(np.hypot(w, h))
+        for _ in range(max(1, int(count))):
+            px, py = rng.uniform(0, w), rng.uniform(0, h)
+            ln = L * rng.uniform(0.08, 0.45)
+            half = rng.uniform(0.3, 1.0) * 1.2 * unit * thickness / 100
+            ax, ay = px - ux * ln / 2, py - uy * ln / 2
+            mx, my = ax + ux * ln / 3, ay + uy * ln / 3
+            # a long thin diamond: pointed at both ends, widest a third of the way in
+            polys.append(np.array([(ax, ay), (mx - uy * half, my + ux * half), (px + ux * ln / 2, py + uy * ln / 2),
+                                   (mx + uy * half, my - ux * half)]))
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask, [np.round(p * 16).astype(np.int32) for p in polys], 255, cv2.LINE_AA, shift=4)
+    cov = (mask.astype(np.float32) / 255)[..., None]
+    rgba[..., :3] = rgba[..., :3] * (1 - cov) + _rgb01(color) * 255 * cov
+    rgba[..., 3:] = np.maximum(rgba[..., 3:], cov * 255)       # lines show on transparent areas too
+    return Image.fromarray((rgba + 0.5).astype(np.uint8), "RGBA")
+
+
 # --------------------------------------------------------------------------- registry
 # name: (function, parameter specs) — specs as in widgets.ParamSliders.
 EFFECTS = {
@@ -1960,6 +2171,25 @@ EFFECTS = {
                                           ("offset", "Start hue °", 0, 360, 0, 5),
                                           ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1),
                                           ("saturation", "Saturation %", -100, 100, 0, 1)]),
+    # Motion and Blur
+    "Zoom Blur": (zoom_blur, [("amount", "Amount %", 1, 100, 20, 1), ("center_x", "Center X %", 0, 100, 50, 1),
+                              ("center_y", "Center Y %", 0, 100, 50, 1), ("clear", "Sharp center %", 0, 100, 0, 1),
+                              ("highlights", "Light streaks %", 0, 100, 30, 1)]),
+    "Spin Blur": (spin_blur, [("angle", "Angle °", -90, 90, 15, 1), ("center_x", "Center X %", 0, 100, 50, 1),
+                              ("center_y", "Center Y %", 0, 100, 50, 1), ("clear", "Sharp center %", 0, 100, 0, 1),
+                              ("highlights", "Light streaks %", 0, 100, 30, 1)]),
+    "Directional Motion Blur": (directional_blur, [("distance", "Distance %", 0.1, 30.0, 5.0, 0.1),
+                                                   ("angle", "Angle °", -180, 180, 0, 1),
+                                                   ("style", "Style", "choice", MOTION_STYLES, "Even"),
+                                                   ("highlights", "Light streaks %", 0, 100, 30, 1)]),
+    "Trails Effect": (trails, [("copies", "Copies", 1, 20, 6, 1), ("spacing", "Spacing %", 0.2, 20.0, 4.0, 0.1),
+                               ("angle", "Trail direction °", -180, 180, 180, 1), ("fade", "Fade %", 0, 100, 50, 1),
+                               ("blend", "Blend", "choice", TRAIL_BLENDS, "Mix")]),
+    "Speed Lines": (speed_lines, [("style", "Style", "choice", SPEED_STYLES, "Radial (focus lines)"),
+                                  ("count", "Lines", 10, 500, 120, 1), ("center_x", "Center X %", 0, 100, 50, 1),
+                                  ("center_y", "Center Y %", 0, 100, 50, 1), ("clear", "Clear center %", 0, 150, 35, 1),
+                                  ("thickness", "Thickness %", 10, 400, 100, 5), ("angle", "Parallel: angle °", -180, 180, 0, 1),
+                                  ("color", "Color", "color", "#000000"), ("blur", "Blur picture %", 0, 100, 0, 1)]),
     # Older effects (until their groups replace them)
     "Pixelate": (io.pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (io.add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -1979,4 +2209,5 @@ EFFECT_GROUPS = {
                             "Embroidery Stitch", "Cracked Glass", "Snow", "Rain", "Bokeh Background Blur"],
     "Color Effects": ["Gradient Map Coloring", "Duotone / Tritone", "Infrared Simulation", "Thermal Camera",
                       "Night Vision", "Sepia Variants", "Psychedelic Colors", "Color Shift Cycling"],
+    "Motion and Blur": ["Zoom Blur", "Spin Blur", "Directional Motion Blur", "Trails Effect", "Speed Lines"],
 }

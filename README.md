@@ -52,6 +52,7 @@ Requires Python 3.10+.
   - *Color Effects*: gradient map, duotone / tritone, infrared, thermal camera, night
     vision, sepia variants (selenium, gold, platinum, cyanotype…), psychedelic colors,
     color shift cycling
+  - *Motion and Blur*: zoom blur, spin blur, directional motion blur, trails, speed lines
   - *Other*: pixelate, add noise, vignette
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer
