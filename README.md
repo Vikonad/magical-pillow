@@ -22,7 +22,9 @@ Requires Python 3.10+.
 - **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, pan
 - Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
 - **Filters** (basic adjustments like brightness, gamma, color balance, exposure and white
-  balance; blur, sharpen, edges, …) and **effects** (pixelate, noise, vignette, …), sorted
+  balance; color and tone filters like multitone, dithering, colorize, color replacement,
+  color isolation and false color; blur, sharpen, edges, …) and **effects** (pixelate,
+  noise, vignette), sorted
   into groups, with sliders, reset and an optional live preview. They run in the
   background, so the window stays smooth, and apply only to the selection if there is one
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection

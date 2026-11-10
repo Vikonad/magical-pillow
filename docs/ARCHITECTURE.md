@@ -395,6 +395,22 @@ Some notes on the Basic Adjustments:
 - Sharpen's Amount is one 3×3 kernel (`soft + f·(image − soft)`), not `Image.blend`:
   Pillow runs kernels without holding the GIL, `blend` stalled the UI for ~0.4 s.
 
+Notes on the Color and Tone filters:
+
+- Sepia Tone, Multitone and False Color Mapping all turn each pixel's brightness into an
+  index into a 256-entry color table (`_gradient` builds it from a list of colors,
+  `_map_luma` looks it up). The false-color maps are in `COLOR_MAPS`.
+- Colorize maps brightness black → chosen color → white (like HSL with the pixel's
+  lightness). Color Replacement *adds* the difference between the two colors where the
+  pixel is close to the source color, so shading inside the area is kept. Color Isolation
+  compares hues around the color wheel and treats nearly gray pixels as "other".
+- Dithering: Floyd–Steinberg uses Pillow's `quantize` (C, doesn't hold the GIL) once per
+  channel against a palette of n gray levels, so any number of levels works (one palette
+  of n³ colors would be capped at 256). Ordered adds an 8×8 Bayer pattern before rounding;
+  the pattern starts at the top-left of the area being filtered (selection or image).
+- Posterize and Solarize moved here from the Effects panel. Posterize now takes a number
+  of levels (2–32) instead of bits.
+
 Every operation is registered in one of two dicts:
 
 ```python
@@ -402,6 +418,18 @@ FILTERS = { "Gaussian Blur": (gaussian_blur, [("radius", "Radius", 0.5, 50, 3, 0
 EFFECTS = { "Pixelate":      (pixelate,      [("block",  "Block size", 2, 128, 8, 1)]), ... }
 #           menu/button name   function       parameters: (kwarg, label, min, max, default, step)
 ```
+
+A parameter spec is one of three kinds (`widgets.ParamSliders` builds the row):
+
+| Kind | Spec | Row | Value passed to the function |
+|---|---|---|---|
+| number | `(key, label, min, max, default, step)` | slider + spin box (float if step < 1) | int / float |
+| color | `(key, label, "color", "#rrggbb")` | color button | `"#rrggbb"` |
+| choice | `(key, label, "choice", [options…], default)` | drop-down | the chosen text |
+
+Values are plain numbers and strings on purpose: they are copied into the undo history
+and may be sent to a helper process (`jobs.run_op`). `widgets.spec_default(spec)` gives
+the default of any kind.
 
 The Filters menu, the Filters/Effects panels and their parameter sliders are all
 generated from these dicts. `FILTER_GROUPS` / `EFFECT_GROUPS` sort the names into groups
@@ -658,13 +686,17 @@ every open/close cycle.
 (plus keyword parameters) and returning a Pillow RGBA image, then register it:
 
 ```python
-def threshold(pim, level=128):
-    return _rgb_only(lambda im: im.convert("L").point(lambda v: 255 if v > level else 0).convert("RGB"))(pim)
+def tint(pim, color="#ff8000", amount=30):
+    c = _rgb01(color)
+    return _rgb_float(lambda a: a + (c - a) * amount / 100)(pim)   # float RGB 0..1, alpha kept
 
-FILTERS["Threshold"] = (threshold, [("level", "Level", 0, 255, 128, 1)])
+FILTERS["Tint"] = (tint, [("color", "Color", "color", "#ff8000"),
+                          ("amount", "Amount %", 0, 100, 30, 1)])
 ```
-and add `"Threshold"` to one of the lists in `FILTER_GROUPS`. It now appears in the Filters
-menu and panel, with a slider, preview, undo and selection support.
+and add `"Tint"` to one of the lists in `FILTER_GROUPS`. It now appears in the Filters
+menu and panel, with its settings, Reset, preview, undo and selection support, and runs in
+the background. Check that it is fast on a big image and doesn't stall the UI (see
+"Background work"); if it does, add it to `jobs.PROCESS_OPS`.
 
 **A new menu command** — in `MainWindow._build_actions()`:
 ```python

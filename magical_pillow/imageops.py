@@ -149,14 +149,6 @@ def vignette(pim, strength=0.6):
     return _rgb_only(fn)(pim)
 
 
-def posterize(pim, bits=3):
-    return _rgb_only(lambda im: ImageOps.posterize(im, int(bits)))(pim)
-
-
-def solarize(pim, threshold=128):
-    return _rgb_only(lambda im: ImageOps.solarize(im, int(threshold)))(pim)
-
-
 # --------------------------------------------------------------------------- basic adjustments
 # These work on float RGB in 0..1 with numpy. `_rgb_float` runs them in strips of rows, so
 # a 12-megapixel image never needs more than a few small float copies at once, and keeps
@@ -307,6 +299,170 @@ def highlights(pim, amount=0):
     return _rgb_float(fn)(pim)
 
 
+# --------------------------------------------------------------------------- color and tone
+def _rgb01(hex_color: str) -> np.ndarray:
+    """"#rrggbb" -> float32 [r, g, b] in 0..1."""
+    h = hex_color.lstrip("#")
+    return np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.float32) / 255
+
+
+def _gradient(stops: list[str], n: int = 256) -> np.ndarray:
+    """n×3 lookup table that runs evenly through the given colors."""
+    cols = np.array([_rgb01(c) for c in stops])
+    x = np.linspace(0, 1, len(stops))
+    t = np.linspace(0, 1, n)
+    return np.stack([np.interp(t, x, cols[:, i]) for i in range(3)], axis=1).astype(np.float32)
+
+
+def _map_luma(a, lut):
+    """Replace each pixel by lut[its brightness]."""
+    idx = np.clip(_luma(a) * (len(lut) - 1) + 0.5, 0, len(lut) - 1).astype(np.intp)
+    return lut[idx]
+
+
+def _hue(a):
+    """Hue in degrees (0..360) and saturation (0..1) of float RGB, like HSV."""
+    mx, mn = a.max(axis=-1), a.min(axis=-1)
+    d = mx - mn
+    safe = np.where(d == 0, 1, d)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    h = np.where(mx == r, (g - b) / safe % 6, np.where(mx == g, (b - r) / safe + 2, (r - g) / safe + 4)) * 60
+    sat = np.where(mx == 0, 0, d / np.where(mx == 0, 1, mx))
+    return np.where(d == 0, 0, h), sat
+
+
+def sepia_tone(pim, tone="#a0703c", amount=100):
+    """Black-and-white photo toned with a color: black → `tone` → white, so shadows and
+    highlights stay neutral (gentler than the classic Sepia matrix). Amount mixes with
+    the original."""
+    lut = _gradient(["#000000", tone, "#ffffff"])
+    k = amount / 100
+    return _rgb_float(lambda a: a + (_map_luma(a, lut) - a) * k)(pim)
+
+
+def multitone(pim, shadows="#1d2b53", midtones="#c05a3c", highlights="#fff1d6", amount=100):
+    """Map the brightness of each pixel to a gradient through three colors (tritone)."""
+    lut = _gradient([shadows, midtones, highlights])
+    k = amount / 100
+    return _rgb_float(lambda a: a + (_map_luma(a, lut) - a) * k)(pim)
+
+
+def posterize(pim, levels=4):
+    """Only `levels` brightness steps per channel (2 = pure on/off colors)."""
+    n = int(levels) - 1
+    return _rgb_float(lambda a: np.floor(a * n + 0.5) / n)(pim)
+
+
+def solarize(pim, threshold=128):
+    """Invert every channel value above `threshold` (like overexposing a film print)."""
+    return _rgb_only(lambda im: ImageOps.solarize(im, int(threshold)))(pim)
+
+
+def threshold(pim, level=128):
+    """Black where the pixel is darker than `level` (0..255), white elsewhere."""
+    t = level / 255
+    return _rgb_float(lambda a: np.repeat((_luma(a) >= t)[..., None], 3, axis=-1).astype(np.float32))(pim)
+
+
+DITHER_METHODS = ["Floyd–Steinberg", "Ordered (Bayer)"]
+
+# 8×8 Bayer matrix: thresholds spread so neighbouring pixels differ as much as possible.
+_BAYER8 = (np.array([[0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26],
+                     [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+                     [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
+                     [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]],
+                    dtype=np.float32) + 0.5) / 64 - 0.5
+
+
+def dithering(pim, method="Floyd–Steinberg", levels=2, gray="Color"):
+    """Reduce to `levels` steps per channel (or gray levels), using a dither pattern so
+    the in-between shades are still suggested.
+
+    Floyd–Steinberg spreads each pixel's rounding error to its neighbours (Pillow's
+    quantize, in C, run per channel). Ordered adds a fixed 8×8 Bayer pattern before
+    rounding: regular cross-hatch look.
+    """
+    n = int(levels)
+    rgb, a = _split_alpha(pim)
+    if gray == "Grayscale":
+        rgb = rgb.convert("L").convert("RGB")
+    if method == "Ordered (Bayer)":
+        src = np.asarray(rgb).astype(np.float32) / 255
+        h, w = src.shape[:2]
+        tile = np.tile(_BAYER8, (h // 8 + 1, w // 8 + 1))[:h, :w, None]
+        out = np.clip(np.floor(src * (n - 1) + 0.5 + tile), 0, n - 1) / (n - 1)
+        im = Image.fromarray((out * 255 + 0.5).astype(np.uint8), "RGB")
+    else:
+        # Each channel is dithered on its own against a palette of n gray levels, so any
+        # number of levels works (one palette of n³ colors would be capped at 256 colors).
+        steps = [round(i * 255 / (n - 1)) for i in range(n)]
+        pal = Image.new("P", (1, 1))
+        flat = [v for s in steps for v in (s, s, s)]
+        pal.putpalette(flat + flat[-3:] * (256 - n))
+        chans = [ch.convert("RGB").quantize(palette=pal, dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+                 for ch in (rgb.split()[:1] if gray == "Grayscale" else rgb.split())]
+        im = Image.merge("RGB", chans * 3 if gray == "Grayscale" else chans)
+    im.putalpha(a)
+    return im
+
+
+def colorize(pim, color="#d08040", amount=100):
+    """Turn the image into shades of one color: black → color → white by brightness."""
+    c = _rgb01(color)
+    k = amount / 100
+
+    def fn(a):
+        lum = _luma(a)[..., None]
+        tinted = np.where(lum < 0.5, 2 * lum * c, c + (2 * lum - 1) * (1 - c))
+        return a + (tinted - a) * k
+    return _rgb_float(fn)(pim)
+
+
+def color_replacement(pim, source="#d03030", target="#3070d0", tolerance=25, softness=20):
+    """Change pixels close to `source` into `target`. The difference between the two
+    colors is added, so shading and texture inside the area are kept. `tolerance` (% of
+    the largest possible color distance) is how close counts; `softness` fades the edge."""
+    src, dst = _rgb01(source), _rgb01(target)
+    t, soft = tolerance / 100, max(softness / 100, 1e-6)
+
+    def fn(a):
+        dist = np.sqrt(((a - src) ** 2).sum(axis=-1) / 3)
+        mask = 1 - _smoothstep(t, t + soft, dist)
+        return a + mask[..., None] * (dst - src)
+    return _rgb_float(fn)(pim)
+
+
+def color_isolation(pim, color="#d03030", hue_range=30, softness=15):
+    """Keep colors whose hue is within `hue_range` degrees of `color`; everything else
+    becomes gray. Nearly gray pixels count as "other" (they have no real hue)."""
+    hue0 = float(_hue(_rgb01(color)[None, None])[0][0, 0])
+    soft = max(softness, 1e-6)
+
+    def fn(a):
+        h, sat = _hue(a)
+        d = np.abs((h - hue0 + 180) % 360 - 180)           # distance around the color wheel
+        keep = (1 - _smoothstep(hue_range, hue_range + soft, d)) * _smoothstep(0.08, 0.2, sat)
+        lum = _luma(a)[..., None]
+        return lum + (a - lum) * keep[..., None]
+    return _rgb_float(fn)(pim)
+
+
+COLOR_MAPS = {
+    "Heat": ["#000000", "#5a0000", "#c81e00", "#ff8c00", "#ffe650", "#ffffff"],
+    "Rainbow": ["#30008c", "#0050ff", "#00c8c8", "#00c800", "#ffe600", "#ff0000"],
+    "Viridis": ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"],
+    "Ice": ["#000000", "#001a4d", "#0050b4", "#00b4dc", "#c8f5ff", "#ffffff"],
+    "Night vision": ["#000000", "#003c00", "#00a000", "#78ff78", "#e6ffe6"],
+}
+
+
+def false_color(pim, palette="Heat", reverse="No"):
+    """Show brightness as colors from a map (dark → first color, bright → last)."""
+    stops = COLOR_MAPS[palette]
+    lut = _gradient(stops[::-1] if reverse == "Yes" else stops)
+    return _rgb_float(lambda a: _map_luma(a, lut))(pim)
+
+
 def flood_fill(img: QImage, x: int, y: int, color, tolerance: int) -> QImage:
     """Contiguous fill from (x, y) on an RGBA image."""
     arr = np.array(qimage_to_pil(img))  # h, w, 4
@@ -343,8 +499,28 @@ def flood_fill(img: QImage, x: int, y: int, color, tolerance: int) -> QImage:
 # parameter spec: list of (key, label, min, max, default, step) — float when step < 1.
 FILTERS = {
     "Grayscale": (grayscale, []),
-    "Invert": (invert, []),
+    "Invert Colors": (invert, []),
     "Sepia": (sepia, []),
+    # Color and Tone
+    "Sepia Tone": (sepia_tone, [("tone", "Tone", "color", "#a0703c"), ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Multitone": (multitone, [("shadows", "Shadows", "color", "#1d2b53"), ("midtones", "Midtones", "color", "#c05a3c"),
+                              ("highlights", "Highlights", "color", "#fff1d6"), ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Solarize": (solarize, [("threshold", "Threshold", 0, 255, 128, 1)]),
+    "Posterize": (posterize, [("levels", "Levels", 2, 32, 4, 1)]),
+    "Threshold": (threshold, [("level", "Level", 0, 255, 128, 1)]),
+    "Dithering": (dithering, [("method", "Method", "choice", DITHER_METHODS, "Floyd–Steinberg"),
+                              ("gray", "Colors", "choice", ["Color", "Grayscale"], "Color"),
+                              ("levels", "Levels", 2, 16, 2, 1)]),
+    "Colorize": (colorize, [("color", "Color", "color", "#d08040"), ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Color Replacement": (color_replacement, [("source", "Replace", "color", "#d03030"),
+                                              ("target", "With", "color", "#3070d0"),
+                                              ("tolerance", "Tolerance %", 0, 100, 25, 1),
+                                              ("softness", "Softness %", 0, 100, 20, 1)]),
+    "Color Isolation": (color_isolation, [("color", "Keep color", "color", "#d03030"),
+                                          ("hue_range", "Hue range °", 0, 180, 30, 1),
+                                          ("softness", "Softness °", 0, 90, 15, 1)]),
+    "False Color Mapping": (false_color, [("palette", "Map", "choice", list(COLOR_MAPS), "Heat"),
+                                          ("reverse", "Reverse", "choice", ["No", "Yes"], "No")]),
     "Gaussian Blur": (gaussian_blur, [("radius", "Radius", 0.5, 50, 3, 0.5)]),
     "Box Blur": (box_blur, [("radius", "Radius", 1, 50, 3, 1)]),
     "Sharpen": (sharpen, [("amount", "Amount %", 100, 400, 200, 10)]),
@@ -382,11 +558,13 @@ FILTERS = {
 # still shows up, in an "Other" group at the end.
 # A name may be in more than one group (Quick Adjustments repeats a few common ones).
 FILTER_GROUPS = {
-    "Quick Adjustments": ["Auto Contrast", "Equalize", "Grayscale", "Invert", "Sepia"],
+    "Quick Adjustments": ["Auto Contrast", "Equalize", "Grayscale", "Invert Colors", "Sepia"],
     "Basic Adjustments": ["Brightness", "Contrast", "Saturation", "Hue Shift", "Gamma Correction",
                           "Color Balance", "Exposure Correction", "White Balance Correction",
                           "Highlights Adjustment", "Temperature"],
-    "Color and Tone": ["Grayscale", "Sepia", "Invert"],
+    "Color and Tone": ["Grayscale", "Sepia", "Sepia Tone", "Multitone", "Invert Colors", "Solarize",
+                       "Posterize", "Threshold", "Dithering", "Colorize", "Color Replacement",
+                       "Color Isolation", "False Color Mapping"],
     "Blur and Sharpen": ["Gaussian Blur", "Box Blur", "Smooth", "Median (Denoise)", "Sharpen", "Unsharp Mask"],
     "Edges and Texture": ["Find Edges", "Contour", "Emboss"],
 }
@@ -395,12 +573,10 @@ EFFECTS = {
     "Pixelate": (pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
     "Vignette": (vignette, [("strength", "Strength", 0.1, 1.0, 0.6, 0.05)]),
-    "Posterize": (posterize, [("bits", "Bits", 1, 8, 3, 1)]),
-    "Solarize": (solarize, [("threshold", "Threshold", 0, 255, 128, 1)]),
 }
 
 EFFECT_GROUPS = {
-    "Stylize": ["Pixelate", "Posterize", "Solarize"],
+    "Stylize": ["Pixelate"],
     "Light and Noise": ["Vignette", "Add Noise"],
 }
 
