@@ -78,7 +78,7 @@ magical_pillow/
 ├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog
 ├── widgets.py              ColorButton, ParamSliders (auto-built slider + spin box rows)
 └── panels/
-    ├── tool_panels.py      left dock panels: Drawing, Filters, Effects, Colors,
+    ├── tool_panels.py      left dock panels: Drawing, Filters, Effects,
     │                       Transformations, Utility, placeholders
     ├── text_panel.py       bottom "Text" panel
     ├── layers_panel.py     right "Layers" tab
@@ -165,7 +165,7 @@ The code relies on this everywhere:
 - **`composite(background=None, rect=None)`** — flattens visible layers into one image
   (used for export, copy merged, the color picker and the histogram).
 - **`set_preview(index, image)`** — temporarily *displays* a different image for one layer
-  without changing it. The Colors panel uses this for live preview; `apply_to_layer` and
+  without changing it. The Filters/Effects panels use this for their preview; `apply_to_layer` and
   undo clear it.
 - **`dispose()`** — called when a project tab closes, see [section 11](#11-memory-management-read-this-before-adding-signals).
 
@@ -376,6 +376,24 @@ Helpers that keep the alpha channel correct:
   (grayscale, invert, sepia, posterize…).
 - `_spatial(filter)` — runs blur-like filters in Pillow's **premultiplied** mode `"RGBa"`,
   so transparent pixels don't bleed dark fringes into edges.
+- `_rgb_float(fn)` — for the Basic Adjustments: `fn` gets float RGB in 0..1 (numpy) and the
+  result is clipped and rounded back. It runs in **strips of 256 rows**, so a 12-megapixel
+  image never needs several full-size float copies at once, and keeps alpha untouched.
+  With default settings every adjustment gives back exactly the same pixels.
+
+Some notes on the Basic Adjustments:
+
+- Brightness, Contrast and Saturation are -100..100 % (Contrast pivots on middle gray,
+  Saturation mixes with the Rec. 709 brightness). Hue Shift uses the CSS `hue-rotate`
+  matrix (keeps brightness). Exposure works in linear light (+1 stop = twice the light).
+- Color Balance shifts R/G/B separately in shadows, midtones and highlights (weights
+  (1−L)², 2L(1−L), L²) and then puts each pixel's brightness back ("preserve luminosity").
+- Temperature and White Balance's manual part share `_temperature_gains`: per-channel
+  multipliers, normalized so brightness stays the same. White Balance's "Auto %" is
+  gray world: scale the channels until their averages (over visible pixels) match.
+- Highlights Adjustment only affects pixels brighter than ~45 % (smoothstep mask).
+- Sharpen's Amount is one 3×3 kernel (`soft + f·(image − soft)`), not `Image.blend`:
+  Pillow runs kernels without holding the GIL, `blend` stalled the UI for ~0.4 s.
 
 Every operation is registered in one of two dicts:
 
@@ -387,8 +405,10 @@ EFFECTS = { "Pixelate":      (pixelate,      [("block",  "Block size", 2, 128, 8
 
 The Filters menu, the Filters/Effects panels and their parameter sliders are all
 generated from these dicts. `FILTER_GROUPS` / `EFFECT_GROUPS` sort the names into groups
-("Blur and Sharpen", …) for the panels and the menu (separators); `grouped()` puts any
-name that isn't in a group into "Other", so a new filter never goes missing.
+("Blur and Sharpen", …) for the panels and the menu (one submenu per group); `grouped()`
+puts any name that isn't in a group into "Other", so a new filter never goes missing. A
+name may be in more than one group: "Quick Adjustments" (first) repeats a few common
+one-click filters.
 
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
@@ -399,7 +419,7 @@ seed for each application.
 
 ### Background work (`jobs.py`)
 
-Filters, effects, color adjustments and their previews run off the UI thread, so the
+Filters, effects and their previews run off the UI thread, so the
 window keeps painting and reacting while they work (a small animated bar in the status
 bar shows that something is running).
 
@@ -523,11 +543,11 @@ close them. **Everything starts closed** (including the Text dock).
 
 - `open_panel` creates the panel the first time (using `PANEL_FACTORIES`), inserts its
   tab in **button order** (`_panel_order`), checks the button and shows the tab. Other code
-  (the "Adjust Colors…" menu item, running a filter from the menu) also calls it, and the
+  (running a filter with settings from the menu) also calls it, and the
   button follows.
 - `close_panel` only removes the tab and hides the panel; the panel object stays in
   `self.panels`, so reopening is instant and keeps its settings. There is one of each
-  panel per window, so this doesn't grow memory. Hiding also cancels the Colors preview.
+  panel per window, so this doesn't grow memory. Hiding also cancels the filter preview.
 - "Text" is different: it shows/hides the bottom Text dock (and selects the Text tool when
   opening). Its checked state follows the dock's `toggleViewAction()`, so hiding the dock
   from the View menu unchecks it too.
@@ -538,8 +558,7 @@ close them. **Everything starts closed** (including the Text dock).
 | Panel | Notes |
 |---|---|
 | `DrawingPanel` | tool buttons + pen/shape/fill settings; two-way synced with `ToolState` |
-| `FiltersPanel` / `EffectsPanel` | `_OpListPanel`, generated from `imageops.FILTERS` / `EFFECTS` and their groups. A fixed settings area on top, a scrolling list of grouped, same-size buttons below. Clicking a button only *selects* the operation: its name, `ParamSliders`, a Preview check box and Apply appear on top (the menu does the same through `select(name)`). Preview: debounced (150 ms), computed in the background by `_LayerPreview`, shown with `doc.set_preview`, recomputed when the undo stack index, active layer or selection changes; cleared when the panel hides or the branch changes. `doc.preview` is shared with `ColorsPanel`, so `_LayerPreview.clear()` only clears a preview it made. Random effects keep one seed per operation until Apply, so the preview and the result match exactly |
-| `ColorsPanel` | sliders → debounced (80 ms) live preview via `doc.set_preview` (computed in the background by `_LayerPreview`, shared with the filter panels); Apply leaves the preview on screen until the result arrives, so it doesn't flicker; Apply commits; hiding the panel cancels the preview |
+| `FiltersPanel` / `EffectsPanel` | `_OpListPanel`, generated from `imageops.FILTERS` / `EFFECTS` and their groups. A fixed settings area on top, a scrolling list of grouped, same-size buttons below. Clicking a button only *selects* the operation: its name, `ParamSliders`, a Preview check box, Reset (back to the defaults) and Apply appear on top (the menu does the same through `select(name)`). A name can have several buttons (`buttons[name]` is a list). The settings pages sit in a `QStackedWidget`; only the shown page gets a non-`Ignored` size policy, otherwise the stack would stay as tall as Color Balance's nine sliders. Preview: debounced (150 ms), computed in the background by `_LayerPreview`, shown with `doc.set_preview`, recomputed when the undo stack index, active layer or selection changes; cleared when the panel hides or the branch changes. The Filters and Effects panels share `doc.preview`, so `_LayerPreview.clear()` only clears a preview it made. Random effects keep one seed per operation until Apply, so the preview and the result match exactly |
 | `TransformPanel`, `UtilityPanel` | just buttons wired to existing `QAction`s (`_action_button`), one per row so they fit the dock width |
 | `PlaceholderPanel` | Animations and AI (not implemented yet) |
 

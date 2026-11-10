@@ -117,6 +117,7 @@ class ParamSliders(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.widgets = {}
+        self.defaults = {spec[0]: spec[4] for spec in specs}
         for spec in specs:
             key, label, lo, hi, default, step = spec
             spin = param_widget(spec)
@@ -141,3 +142,8 @@ class ParamSliders(QWidget):
 
     def values(self) -> dict:
         return {k: w.value() for k, w in self.widgets.items()}
+
+    def reset(self):
+        """Put every parameter back to its default (one `changed` signal per change)."""
+        for key, default in self.defaults.items():
+            self.widgets[key].setValue(default)

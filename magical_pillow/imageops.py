@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 from PySide6.QtGui import QImage
 
 WORK_FORMAT = QImage.Format.Format_ARGB32_Premultiplied
@@ -74,8 +74,16 @@ def box_blur(pim, radius=3):
     return _spatial(ImageFilter.BoxBlur(radius))(pim)
 
 
-def sharpen(pim):
-    return _spatial(ImageFilter.SHARPEN)(pim)
+def sharpen(pim, amount=200):
+    """amount 100..400 %: 100 changes nothing; higher values push the image away from a
+    slightly blurred copy of itself (like the old Colors panel's Sharpness slider)."""
+    # result = soft + f·(image − soft), where soft is Pillow's SMOOTH (3×3: 1s around a 5,
+    # /13). Written as one 3×3 kernel, because Pillow runs kernels without holding the GIL
+    # (Image.blend holds it and stalled the UI for ~0.4 s on 4000×3000).
+    f = amount / 100
+    side = -(f - 1) / 13
+    weights = [side] * 4 + [f - (f - 1) * 5 / 13] + [side] * 4
+    return _spatial(ImageFilter.Kernel((3, 3), weights, scale=1))(pim)
 
 
 def unsharp_mask(pim, radius=2, percent=150, threshold=3):
@@ -149,23 +157,154 @@ def solarize(pim, threshold=128):
     return _rgb_only(lambda im: ImageOps.solarize(im, int(threshold)))(pim)
 
 
-# --------------------------------------------------------------------------- adjustments
-def adjust(pim, brightness=1.0, contrast=1.0, saturation=1.0, sharpness=1.0, hue=0):
-    def fn(im):
-        if brightness != 1.0:
-            im = ImageEnhance.Brightness(im).enhance(brightness)
-        if contrast != 1.0:
-            im = ImageEnhance.Contrast(im).enhance(contrast)
-        if saturation != 1.0:
-            im = ImageEnhance.Color(im).enhance(saturation)
-        if sharpness != 1.0:
-            im = ImageEnhance.Sharpness(im).enhance(sharpness)
-        if hue:
-            hsv = np.array(im.convert("HSV"))
-            hsv[..., 0] = (hsv[..., 0].astype(np.int16) + int(hue * 255 / 360)) % 256
-            im = Image.fromarray(hsv, "HSV").convert("RGB")
+# --------------------------------------------------------------------------- basic adjustments
+# These work on float RGB in 0..1 with numpy. `_rgb_float` runs them in strips of rows, so
+# a 12-megapixel image never needs more than a few small float copies at once, and keeps
+# the alpha channel untouched.
+_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)   # Rec. 709 weights
+_STRIP = 256
+
+
+def _rgb_float(fn):
+    """Wrap fn(rgb: float32 array H×W×3 in 0..1) -> array; result is clipped and rounded."""
+    def run(pim):
+        rgb, a = _split_alpha(pim)
+        src = np.asarray(rgb)
+        out = np.empty_like(src)
+        for y in range(0, src.shape[0], _STRIP):
+            strip = src[y:y + _STRIP].astype(np.float32) / 255
+            out[y:y + _STRIP] = (np.clip(fn(strip), 0, 1) * 255 + 0.5).astype(np.uint8)
+        im = Image.fromarray(out, "RGB")
+        im.putalpha(a)
         return im
-    return _rgb_only(fn)(pim)
+    return run
+
+
+def _luma(arr):
+    return arr @ _LUMA
+
+
+def _smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def brightness(pim, amount=0):
+    """amount -100..100 %: scales the colors (black stays black)."""
+    f = 1 + amount / 100
+    return _rgb_float(lambda a: a * f)(pim)
+
+
+def contrast(pim, amount=0):
+    """amount -100..100 %: pushes colors away from (or towards) middle gray."""
+    f = 1 + amount / 100
+    return _rgb_float(lambda a: (a - 0.5) * f + 0.5)(pim)
+
+
+def saturation(pim, amount=0):
+    """amount -100..100 %: -100 is grayscale, +100 doubles the color."""
+    f = 1 + amount / 100
+
+    def fn(a):
+        lum = _luma(a)[..., None]
+        return lum + (a - lum) * f
+    return _rgb_float(fn)(pim)
+
+
+def hue_shift(pim, degrees=0):
+    """Rotate all hues around the color wheel, keeping brightness (the CSS hue-rotate matrix)."""
+    t = np.radians(degrees)
+    c, s = np.cos(t), np.sin(t)
+    m = np.array([
+        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+    ], dtype=np.float32)
+    return _rgb_float(lambda a: a @ m.T)(pim)
+
+
+def gamma_correction(pim, gamma=1.0):
+    """gamma > 1 brightens the midtones, < 1 darkens them; black and white stay put."""
+    inv = 1 / gamma
+    return _rgb_float(lambda a: np.power(a, inv))(pim)
+
+
+def color_balance(pim, shadows_r=0, shadows_g=0, shadows_b=0, midtones_r=0, midtones_g=0, midtones_b=0,
+                  highlights_r=0, highlights_g=0, highlights_b=0):
+    """Push red/green/blue up or down (-100..100) separately in dark, middle and bright areas.
+
+    Like most editors' Color Balance with "preserve luminosity": the brightness of every
+    pixel is kept, only its color moves.
+    """
+    shifts = np.array([[shadows_r, shadows_g, shadows_b],
+                       [midtones_r, midtones_g, midtones_b],
+                       [highlights_r, highlights_g, highlights_b]], dtype=np.float32) / 100 * 0.3
+
+    def fn(a):
+        lum = _luma(a)
+        w_s, w_h = (1 - lum) ** 2, lum ** 2                 # how much each tone range applies
+        w_m = 1 - w_s - w_h
+        out = a + w_s[..., None] * shifts[0] + w_m[..., None] * shifts[1] + w_h[..., None] * shifts[2]
+        return out + (lum - _luma(out))[..., None]           # keep the original brightness
+    return _rgb_float(fn)(pim)
+
+
+def _to_linear(a):
+    return np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+
+
+def _to_srgb(a):
+    a = np.clip(a, 0, 1)
+    return np.where(a <= 0.0031308, a * 12.92, 1.055 * a ** (1 / 2.4) - 0.055)
+
+
+def exposure(pim, stops=0.0):
+    """Like changing a camera's exposure: +1 stop doubles the light (in linear light)."""
+    f = 2.0 ** stops
+    return _rgb_float(lambda a: _to_srgb(_to_linear(a) * f))(pim)
+
+
+def _temperature_gains(temperature: float, tint: float = 0.0) -> np.ndarray:
+    """Per-channel multipliers: temperature -100 (cool/blue) .. 100 (warm/yellow), tint
+    -100 (green) .. 100 (magenta). Scaled so overall brightness stays the same."""
+    k, t = temperature / 100, tint / 100
+    g = np.array([1 + 0.2 * k, 1 - 0.2 * t, 1 - 0.2 * k], dtype=np.float32)
+    return g / float(g @ _LUMA)
+
+
+def temperature(pim, amount=0):
+    gains = _temperature_gains(amount)
+    return _rgb_float(lambda a: a * gains)(pim)
+
+
+def white_balance(pim, auto=100, temperature=0, tint=0):
+    """Remove a color cast. `auto` (0..100 %) uses the "gray world" idea: on average a
+    photo should be neutral gray, so each channel is scaled until their averages match.
+    `temperature` and `tint` then adjust by hand (0 auto = fully manual)."""
+    rgba = np.asarray(pim.convert("RGBA"))
+    gains = np.ones(3, dtype=np.float32)
+    if auto:
+        visible = rgba[..., 3] > 0                      # ignore transparent pixels
+        if visible.any():
+            means = rgba[..., :3][visible].mean(axis=0, dtype=np.float64)
+            if means.min() > 0:
+                full = np.clip(means.mean() / means, 0.25, 4.0)   # don't explode on one-color images
+                gains = (1 + (full - 1) * auto / 100).astype(np.float32)
+    gains = gains * _temperature_gains(temperature, tint)
+    return _rgb_float(lambda a: a * gains)(pim)
+
+
+def highlights(pim, amount=0):
+    """amount -100 (recover / darken bright areas) .. 100 (brighten them). Dark areas are
+    left alone; the effect fades in from the midtones up."""
+    s = amount / 100
+
+    def fn(a):
+        lum = _luma(a)
+        m = _smoothstep(0.45, 1.0, lum)
+        room = (1 - lum) if s > 0 else lum                  # brighten towards white, darken towards gray
+        return a + (s * m * 0.5 * room)[..., None]
+    return _rgb_float(fn)(pim)
 
 
 def flood_fill(img: QImage, x: int, y: int, color, tolerance: int) -> QImage:
@@ -208,7 +347,7 @@ FILTERS = {
     "Sepia": (sepia, []),
     "Gaussian Blur": (gaussian_blur, [("radius", "Radius", 0.5, 50, 3, 0.5)]),
     "Box Blur": (box_blur, [("radius", "Radius", 1, 50, 3, 1)]),
-    "Sharpen": (sharpen, []),
+    "Sharpen": (sharpen, [("amount", "Amount %", 100, 400, 200, 10)]),
     "Unsharp Mask": (unsharp_mask, [("radius", "Radius", 1, 20, 2, 1),
                                     ("percent", "Amount %", 10, 500, 150, 10)]),
     "Smooth": (smooth, []),
@@ -218,13 +357,36 @@ FILTERS = {
     "Contour": (contour, []),
     "Auto Contrast": (auto_contrast, []),
     "Equalize": (equalize, []),
+    # Basic Adjustments
+    "Brightness": (brightness, [("amount", "Amount %", -100, 100, 0, 1)]),
+    "Contrast": (contrast, [("amount", "Amount %", -100, 100, 0, 1)]),
+    "Saturation": (saturation, [("amount", "Amount %", -100, 100, 0, 1)]),
+    "Hue Shift": (hue_shift, [("degrees", "Degrees", -180, 180, 0, 1)]),
+    "Gamma Correction": (gamma_correction, [("gamma", "Gamma", 0.1, 5.0, 1.0, 0.05)]),
+    "Color Balance": (color_balance, [
+        ("shadows_r", "Shadows red", -100, 100, 0, 1), ("shadows_g", "Shadows green", -100, 100, 0, 1),
+        ("shadows_b", "Shadows blue", -100, 100, 0, 1), ("midtones_r", "Midtones red", -100, 100, 0, 1),
+        ("midtones_g", "Midtones green", -100, 100, 0, 1), ("midtones_b", "Midtones blue", -100, 100, 0, 1),
+        ("highlights_r", "Highlights red", -100, 100, 0, 1), ("highlights_g", "Highlights green", -100, 100, 0, 1),
+        ("highlights_b", "Highlights blue", -100, 100, 0, 1)]),
+    "Exposure Correction": (exposure, [("stops", "Stops", -5.0, 5.0, 0.0, 0.1)]),
+    "White Balance Correction": (white_balance, [("auto", "Auto %", 0, 100, 100, 1),
+                                                  ("temperature", "Temperature", -100, 100, 0, 1),
+                                                  ("tint", "Tint", -100, 100, 0, 1)]),
+    "Highlights Adjustment": (highlights, [("amount", "Amount", -100, 100, 0, 1)]),
+    "Temperature": (temperature, [("amount", "Cool ↔ warm", -100, 100, 0, 1)]),
 }
 
 # How the Filters / Effects panels and the Filters menu group the operations above.
-# Every name in FILTERS / EFFECTS should appear in exactly one group; anything left out
+# Every name in FILTERS / EFFECTS should appear in at least one group; anything left out
 # still shows up, in an "Other" group at the end.
+# A name may be in more than one group (Quick Adjustments repeats a few common ones).
 FILTER_GROUPS = {
-    "Color and Tone": ["Grayscale", "Sepia", "Invert", "Auto Contrast", "Equalize"],
+    "Quick Adjustments": ["Auto Contrast", "Equalize", "Grayscale", "Invert", "Sepia"],
+    "Basic Adjustments": ["Brightness", "Contrast", "Saturation", "Hue Shift", "Gamma Correction",
+                          "Color Balance", "Exposure Correction", "White Balance Correction",
+                          "Highlights Adjustment", "Temperature"],
+    "Color and Tone": ["Grayscale", "Sepia", "Invert"],
     "Blur and Sharpen": ["Gaussian Blur", "Box Blur", "Smooth", "Median (Denoise)", "Sharpen", "Unsharp Mask"],
     "Edges and Texture": ["Find Edges", "Contour", "Emboss"],
 }

@@ -25,7 +25,7 @@ from .panels.branches_panel import BranchesPanel
 from .panels.info_panels import AnalysisPanel
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
-from .panels.tool_panels import (ColorsPanel, DrawingPanel, EffectsPanel, FiltersPanel,
+from .panels.tool_panels import (DrawingPanel, EffectsPanel, FiltersPanel,
                                  PlaceholderPanel, TransformPanel, UtilityPanel)
 from .project import FIRST_BRANCH, PROJECT_EXT, Project
 from .tools import TOOL_PANEL, TOOLS, ToolState
@@ -290,8 +290,7 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         grid.setSpacing(4)
         layout = [("Drawing", 0, 0, 1), ("Text", 0, 1, 1), ("Filters", 1, 0, 1), ("Effects", 1, 1, 1),
-                  ("Utility", 2, 0, 2), ("Animations", 3, 0, 2),
-                  ("Colors Manipulation", 4, 0, 2), ("Transformations", 5, 0, 2)]
+                  ("Utility", 2, 0, 2), ("Animations", 3, 0, 2), ("Transformations", 4, 0, 2)]
         # The buttons are toggles: checked means "this panel's tab is open". Clicking a
         # checked button closes the tab again; the tabs themselves have no close button.
         self.panel_buttons: dict[str, QPushButton] = {}
@@ -386,12 +385,12 @@ class MainWindow(QMainWindow):
         self.branch_menu.aboutToShow.connect(self._fill_branch_menu)
         self._branch_switch_actions: list[QAction] = []
         fm = mb.addMenu("Filte&rs")
-        for i, names in enumerate(imageops.grouped(imageops.FILTERS, imageops.FILTER_GROUPS).values()):
-            if i:
-                fm.addSeparator()
+        # One submenu per group: with the full filter list a flat menu would be very long.
+        for group, names in imageops.grouped(imageops.FILTERS, imageops.FILTER_GROUPS).items():
+            sub = fm.addMenu(group)
             for name in names:
                 fn, specs = imageops.FILTERS[name]
-                act = fm.addAction(name + ("…" if specs else ""))
+                act = sub.addAction(name + ("…" if specs else ""))
                 act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
                 self._doc_actions.append(act)
         fm.addSeparator()
@@ -404,9 +403,6 @@ class MainWindow(QMainWindow):
                 act = em.addAction(name + ("…" if specs else ""))
                 act.triggered.connect(lambda _=False, n=name, f=fn, s=specs: self._menu_filter(n, f, s))
                 self._doc_actions.append(act)
-        fm.addSeparator()
-        adj = fm.addAction("Adjust &Colors…")
-        adj.triggered.connect(lambda: self.open_panel("Colors Manipulation"))
         menu("&Tools", [f"tool_{t}" for t in TOOLS] + [None, "swap_colors", "brush_smaller", "brush_bigger"])
         menu("&Help", ["shortcuts", None, "about"])
 
@@ -451,7 +447,6 @@ class MainWindow(QMainWindow):
         "Filters": FiltersPanel,
         "Effects": EffectsPanel,
         "Utility": UtilityPanel,
-        "Colors Manipulation": ColorsPanel,
         "Transformations": TransformPanel,
     }
 
@@ -482,7 +477,7 @@ class MainWindow(QMainWindow):
             pos = self._panel_order.index(name)
             index = sum(1 for n in self._panel_order[:pos]
                         if n in self.panels and self.panel_tabs.indexOf(self.panels[n]) != -1)
-            self.panel_tabs.insertTab(index, panel, "Colors" if name == "Colors Manipulation" else name)
+            self.panel_tabs.insertTab(index, panel, name)
         self._set_panel_open(name, True)
         self.left_dock.show()
         if focus:
@@ -501,7 +496,7 @@ class MainWindow(QMainWindow):
         panel = self.panels.get(name)
         if panel is not None and (i := self.panel_tabs.indexOf(panel)) != -1:
             self.panel_tabs.removeTab(i)
-            panel.hide()  # removeTab doesn't hide it; hiding also cancels the Colors preview
+            panel.hide()  # removeTab doesn't hide it; hiding also cancels the filter preview
         self._set_panel_open(name, False)
 
     def _set_panel_open(self, name: str, is_open: bool):

@@ -274,10 +274,14 @@ class _OpListPanel(QWidget):
         self.preview_box = QCheckBox("Preview")
         self.preview_box.setToolTip("Show the result on the canvas before applying it")
         self.preview_box.toggled.connect(self._schedule_preview)
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.setToolTip("Put this filter's settings back to their defaults")
+        self.reset_btn.clicked.connect(self.reset_settings)
         apply_btn = QPushButton("Apply")
         apply_btn.setToolTip("Apply to the active layer (inside the selection, if any)")
         apply_btn.clicked.connect(self.apply)
         row.addWidget(self.preview_box)
+        row.addWidget(self.reset_btn)
         row.addWidget(apply_btn, 1)
         sl.addLayout(row)
         self.settings.hide()
@@ -295,7 +299,8 @@ class _OpListPanel(QWidget):
         inner = QWidget()
         body = QVBoxLayout(inner)
         body.setContentsMargins(6, 6, 6, 6)
-        self.buttons: dict[str, QPushButton] = {}
+        # name -> its buttons (a name can be in more than one group, e.g. Quick Adjustments)
+        self.buttons: dict[str, list[QPushButton]] = {}
         self.button_group = QButtonGroup(self)   # exclusive: one operation selected at a time
         for group, names in imageops.grouped(registry, groups).items():
             box = QGroupBox(group)
@@ -307,7 +312,7 @@ class _OpListPanel(QWidget):
                 btn.clicked.connect(self._button_clicked)
                 self.button_group.addButton(btn)
                 bl.addWidget(btn)
-                self.buttons[name] = btn
+                self.buttons.setdefault(name, []).append(btn)
             body.addWidget(box)
         body.addStretch(1)
         scroll.setWidget(inner)
@@ -319,23 +324,38 @@ class _OpListPanel(QWidget):
 
     # ------------------------------------------------------------------ selection
     def _button_clicked(self):
-        self.select(next(n for n, b in self.buttons.items() if b is self.sender()))
+        btn = self.sender()
+        self.select(next(n for n, bs in self.buttons.items() if btn in bs), btn)
 
-    def select(self, name: str):
-        """Show the settings of operation `name` (also used by the Filters menu)."""
+    def select(self, name: str, button: QPushButton | None = None):
+        """Show the settings of operation `name` (also used by the Filters menu).
+        `button` is the one that was clicked, when the name is in several groups."""
         self.current = name
-        self.buttons[name].setChecked(True)
+        (button or self.buttons[name][0]).setChecked(True)
         specs = self.registry[name][1]
         if specs and name not in self.forms:
             form = ParamSliders(specs)
             form.changed.connect(self._schedule_preview)
             self.forms[name] = form
             self.form_stack.addWidget(form)
-        self.form_stack.setCurrentWidget(self.forms.get(name, self.no_settings))
+        page = self.forms.get(name, self.no_settings)
+        # A QStackedWidget is as tall as its tallest page; let only the shown page count,
+        # so a short filter doesn't keep the space of Color Balance's nine sliders.
+        for i in range(self.form_stack.count()):
+            w = self.form_stack.widget(i)
+            policy = QSizePolicy.Policy.Preferred if w is page else QSizePolicy.Policy.Ignored
+            w.setSizePolicy(policy, policy)
+        self.form_stack.setCurrentWidget(page)
+        self.form_stack.adjustSize()
+        self.reset_btn.setVisible(page is not self.no_settings)
         self.name_label.setText(name)
         self.hint.hide()
         self.settings.show()
         self._schedule_preview()
+
+    def reset_settings(self):
+        if self.current in self.forms:
+            self.forms[self.current].reset()
 
     def params(self) -> dict:
         fn, _specs = self.registry[self.current]
@@ -408,113 +428,6 @@ class FiltersPanel(_OpListPanel):
 class EffectsPanel(_OpListPanel):
     def __init__(self, win, parent=None):
         super().__init__(imageops.EFFECTS, imageops.EFFECT_GROUPS, win, parent)
-
-
-# ---------------------------------------------------------------------------- Colors Manipulation
-class ColorsPanel(_Panel):
-    SLIDERS = [  # key, label, min, max, default
-        ("brightness", "Brightness", 0, 200, 100),
-        ("contrast", "Contrast", 0, 200, 100),
-        ("saturation", "Saturation", 0, 200, 100),
-        ("sharpness", "Sharpness", 0, 300, 100),
-        ("hue", "Hue shift", -180, 180, 0),
-    ]
-
-    def __init__(self, win, parent=None):
-        super().__init__("Colors", win, parent)
-        note = QLabel("Live preview on the active layer. Press Apply to keep it.")
-        note.setWordWrap(True)
-        note.setEnabled(False)
-        self.body.addWidget(note)
-        form = QFormLayout()
-        self.sliders: dict[str, QSlider] = {}
-        self.value_labels: dict[str, QLabel] = {}
-        for key, label, lo, hi, default in self.SLIDERS:
-            s = QSlider(Qt.Orientation.Horizontal)
-            s.setRange(lo, hi)
-            s.setValue(default)
-            val = QLabel()
-            val.setMinimumWidth(36)
-            s.valueChanged.connect(self._changed)
-            row = QHBoxLayout()
-            row.addWidget(s, 1)
-            row.addWidget(val)
-            form.addRow(label + ":", row)
-            self.sliders[key] = s
-            self.value_labels[key] = val
-        self.body.addLayout(form)
-        row = QHBoxLayout()
-        apply_btn = QPushButton("Apply")
-        apply_btn.clicked.connect(self.apply)
-        reset_btn = QPushButton("Reset")
-        reset_btn.clicked.connect(self.reset)
-        row.addWidget(apply_btn)
-        row.addWidget(reset_btn)
-        self.body.addLayout(row)
-
-        self.body.addWidget(QLabel("Quick adjustments:"))
-        for name in ("Auto Contrast", "Equalize", "Grayscale", "Invert", "Sepia"):
-            b = QPushButton(name)
-            fn = imageops.FILTERS[name][0]
-            b.clicked.connect(lambda _=False, n=name, f=fn: win.run_pil_op(f, n, {}))
-            self.body.addWidget(b)
-        self.finish()
-
-        self._timer = QTimer(self, singleShot=True, interval=80, timeout=self._update_preview)
-        self.preview = _LayerPreview(win)
-        self._update_labels()
-        win.document_changed.connect(self.reset)
-
-    def params(self) -> dict:
-        v = {k: s.value() for k, s in self.sliders.items()}
-        return {"brightness": v["brightness"] / 100, "contrast": v["contrast"] / 100,
-                "saturation": v["saturation"] / 100, "sharpness": v["sharpness"] / 100, "hue": v["hue"]}
-
-    def is_default(self) -> bool:
-        return all(self.sliders[k].value() == d for k, _, _, _, d in self.SLIDERS)
-
-    def _update_labels(self):
-        for key, s in self.sliders.items():
-            self.value_labels[key].setText(f"{s.value()}°" if key == "hue" else f"{s.value()}%")
-
-    def _changed(self):
-        self._update_labels()
-        self._timer.start()
-
-    def _update_preview(self):
-        doc = self.win.doc
-        if doc is None:
-            return
-        if self.is_default():
-            self.preview.clear()
-            return
-        self.preview.request(doc, functools.partial(jobs.run_op, imageops.adjust, params=self.params()))
-
-    def apply(self):
-        if self.win.doc is None or self.is_default():
-            return
-        params = self.params()
-        self._timer.stop()
-        self.win.run_pil_op(imageops.adjust, "Adjust colors", params)
-        # Leave the preview on screen until the result arrives (it's computed in the
-        # background); adding the undo step replaces it. Only stop results still on the way.
-        self.preview.drop_pending()
-        self._reset_sliders()
-
-    def reset(self, *_):
-        self._reset_sliders()
-        self.preview.clear()
-
-    def _reset_sliders(self):
-        self._timer.stop()
-        for key, _, _, _, default in self.SLIDERS:
-            with QSignalBlocker(self.sliders[key]):
-                self.sliders[key].setValue(default)
-        self._update_labels()
-
-    def hideEvent(self, e):
-        self.reset()
-        super().hideEvent(e)
 
 
 # ---------------------------------------------------------------------------- Transformations
