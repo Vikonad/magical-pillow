@@ -426,6 +426,25 @@ Notes on the Sharpening filters:
   a midtone mask 1 − (2L − 1)², so shadows and highlights are protected.
 - Unsharp Mask is still Pillow's, now with its Threshold setting exposed.
 
+Notes on the Edge Detections:
+
+- They all look at brightness only and output a gray edge map (`_gray_spatial`; alpha is
+  kept). `_look` applies Strength % and "White on black" / "Black on white".
+- Sobel, Scharr and Prewitt share `_gradient_edges(name)`: x kernel from
+  `_GRADIENT_KERNELS`, y kernel = its transpose, magnitude divided by the kernel's
+  response to a full 0→1 step (4, 16, 3), so Strength 100 % puts a full step at white.
+  The generated functions get a proper `__qualname__`, so they can still be pickled to a
+  helper process.
+- Roberts' kernels are diagonal, so its direction choice is "Lines along ↘ / ↙", not
+  vertical/horizontal.
+- Canny = `cv2.Canny` (L2 gradient) on 8-bit brightness after an optional Gaussian blur.
+- Laplacian of Gaussian is scale-normalized (× σ²) and × 4.13 (≈ √(2πe)), so a full step
+  peaks near white at any σ.
+- Sketch Edges: "color dodge" of brightness with a blurred negative of itself, raised to
+  a power (Darkness). "Colored" multiplies by a lightened copy of the picture.
+- The old Find Edges, Contour, Emboss (and Smooth) aren't in the user's list; they're in
+  the "Other" group.
+
 Notes on the Color and Tone filters:
 
 - Sepia Tone, Multitone and False Color Mapping all turn each pixel's brightness into an

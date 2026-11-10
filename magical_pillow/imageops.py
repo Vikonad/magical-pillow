@@ -491,6 +491,133 @@ def clarity(pim, amount=40, radius=30):
     return _premul_rgb(fn)(pim)
 
 
+# --------------------------------------------------------------------------- edge detection
+# All of these look at brightness only and give a grayscale edge map. Strength 100 % is
+# scaled so a full black→white step gives a full-strength (white) edge.
+EDGE_DIRECTIONS = ["All", "Vertical only", "Horizontal only"]
+EDGE_LOOKS = ["White on black", "Black on white"]
+
+# name: (x kernel, normalization). The y kernel is the transpose. Normalization = the
+# response to a 0→1 step, so dividing by it puts a full step at 1.
+_GRADIENT_KERNELS = {
+    "sobel": (np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], np.float32), 4.0),
+    "scharr": (np.array([[-3, 0, 3], [-10, 0, 10], [-3, 0, 3]], np.float32), 16.0),
+    "prewitt": (np.array([[-1, 0, 1], [-1, 0, 1], [-1, 0, 1]], np.float32), 3.0),
+}
+
+
+def _gray_spatial(fn):
+    """Run fn(lum: float32 H×W in 0..1) -> gray H×W on the whole image; alpha is kept."""
+    def run(pim):
+        rgb, a = _split_alpha(pim)
+        lum = _luma(np.asarray(rgb).astype(np.float32) / 255)
+        g = np.clip(fn(lum), 0, 1)
+        out = np.repeat((g * 255 + 0.5).astype(np.uint8)[..., None], 3, axis=-1)
+        im = Image.fromarray(out, "RGB")
+        im.putalpha(a)
+        return im
+    return run
+
+
+def _look(mag, strength, look):
+    g = np.clip(mag * strength / 100, 0, 1)
+    return 1 - g if look == "Black on white" else g
+
+
+def _filter(a, k):
+    cv2 = _cv()
+    return cv2.filter2D(a, -1, k, borderType=cv2.BORDER_REPLICATE)
+
+
+def _gradient_edges(name):
+    kx, norm = _GRADIENT_KERNELS[name]
+
+    def edges(pim, direction="All", strength=100, look="White on black"):
+        def fn(lum):
+            gx = _filter(lum, kx) if direction != "Horizontal only" else 0
+            gy = _filter(lum, kx.T) if direction != "Vertical only" else 0
+            return _look(np.sqrt(gx * gx + gy * gy) / norm, strength, look)
+        return _gray_spatial(fn)(pim)
+    edges.__name__ = f"{name}_edges"
+    edges.__qualname__ = edges.__name__   # so a helper process could find it by name
+    return edges
+
+
+sobel_edges = _gradient_edges("sobel")
+scharr_edges = _gradient_edges("scharr")
+prewitt_edges = _gradient_edges("prewitt")
+
+
+ROBERTS_DIRECTIONS = ["All", "Lines along ↘", "Lines along ↙"]
+
+
+def roberts_edges(pim, direction="All", strength=100, look="White on black"):
+    """Roberts cross: 2×2 diagonal differences. The thinnest, most noise-sensitive edges.
+    Its two kernels are diagonal, so the direction choice is per diagonal (vertical and
+    horizontal sides show up in both)."""
+    k1 = np.array([[1, 0], [0, -1]], np.float32)          # differences along ↘: finds lines along ↙
+    k2 = np.array([[0, 1], [-1, 0]], np.float32)          # differences along ↙: finds lines along ↘
+
+    def fn(lum):
+        g1 = _filter(lum, k1) if direction != "Lines along ↘" else 0
+        g2 = _filter(lum, k2) if direction != "Lines along ↙" else 0
+        return _look(np.sqrt(g1 * g1 + g2 * g2), strength, look)
+    return _gray_spatial(fn)(pim)
+
+
+def canny_edges(pim, low=50, high=150, blur=1.0, look="White on black"):
+    """Canny: thin (1 px), connected outlines. Edges stronger than `high` are kept, and
+    weaker ones down to `low` only where they continue a strong edge. `blur` (Gaussian σ,
+    0 = none) first, so noise doesn't make edges."""
+    def fn(lum):
+        cv2 = _cv()
+        g = (lum * 255 + 0.5).astype(np.uint8)
+        if blur > 0:
+            g = cv2.GaussianBlur(g, (0, 0), float(blur), borderType=cv2.BORDER_REPLICATE)
+        e = cv2.Canny(g, float(min(low, high)), float(max(low, high)), L2gradient=True)
+        return _look(e.astype(np.float32) / 255, 100, look)
+    return _gray_spatial(fn)(pim)
+
+
+def log_edges(pim, sigma=2.0, strength=100, look="White on black"):
+    """Laplacian of Gaussian: blur by `sigma`, then the Laplacian. Larger sigma finds
+    bigger, softer edges and ignores fine detail and noise."""
+    # sigma² makes the response independent of scale; 4.13 ≈ √(2πe) puts a full step at 1.
+    scale = 4.13 * sigma * sigma
+
+    def fn(lum):
+        cv2 = _cv()
+        b = cv2.GaussianBlur(lum, (0, 0), float(sigma), borderType=cv2.BORDER_REPLICATE)
+        lap = cv2.Laplacian(b, cv2.CV_32F, ksize=1, borderType=cv2.BORDER_REPLICATE)
+        return _look(np.abs(lap) * scale, strength, look)
+    return _gray_spatial(fn)(pim)
+
+
+SKETCH_COLORS = ["Gray", "Colored"]
+
+
+def sketch_edges(pim, width=8, darkness=2.0, color="Gray"):
+    """Pencil-sketch look: dark lines on white. Classic "color dodge" trick: divide the
+    image by a blurred negative of itself; flat areas go white, edges stay dark.
+    `width` is the blur size (thicker, softer lines), `darkness` deepens the lines.
+    "Colored" tints the sketch with the picture's own colors."""
+    def run(pim):
+        cv2 = _cv()
+        rgb, a = _split_alpha(pim)
+        src = np.asarray(rgb).astype(np.float32) / 255
+        lum = _luma(src)
+        blur = cv2.GaussianBlur(1 - lum, (0, 0), float(width), borderType=cv2.BORDER_REPLICATE)
+        sk = np.clip(lum / np.maximum(1 - blur, 1e-4), 0, 1) ** darkness
+        if color == "Colored":
+            out = sk[..., None] * (0.45 + 0.55 * src)      # lighter version of the colors
+        else:
+            out = np.repeat(sk[..., None], 3, axis=-1)
+        im = Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGB")
+        im.putalpha(a)
+        return im
+    return run(pim)
+
+
 # --------------------------------------------------------------------------- color and tone
 def _rgb01(hex_color: str) -> np.ndarray:
     """"#rrggbb" -> float32 [r, g, b] in 0..1."""
@@ -687,6 +814,9 @@ def flood_fill(img: QImage, x: int, y: int, color, tolerance: int) -> QImage:
     return pil_to_qimage(Image.fromarray(arr, "RGBA"))
 
 
+_EDGE_SPECS = [("direction", "Edges", "choice", EDGE_DIRECTIONS, "All"), ("strength", "Strength %", 10, 500, 100, 5),
+               ("look", "Look", "choice", EDGE_LOOKS, "White on black")]
+
 # Registry used by menus and panels: name -> (callable, parameter spec)
 # parameter spec: list of (key, label, min, max, default, step) — float when step < 1.
 FILTERS = {
@@ -724,6 +854,19 @@ FILTERS = {
     "Laplacian Sharpening": (laplacian_sharpen, [("amount", "Amount %", 0, 300, 50, 5),
                                                  ("neighbours", "Neighbours", "choice", ["4", "8"], "4")]),
     "Clarity Boost": (clarity, [("amount", "Amount", -100, 100, 40, 1), ("radius", "Radius", 5, 100, 30, 1)]),
+    # Edge Detections
+    "Sobel": (sobel_edges, _EDGE_SPECS),
+    "Scharr": (scharr_edges, _EDGE_SPECS),
+    "Canny": (canny_edges, [("low", "Low threshold", 0, 255, 50, 1), ("high", "High threshold", 0, 255, 150, 1),
+                            ("blur", "Blur before", 0.0, 5.0, 1.0, 0.1),
+                            ("look", "Look", "choice", EDGE_LOOKS, "White on black")]),
+    "Prewitt": (prewitt_edges, _EDGE_SPECS),
+    "Roberts": (roberts_edges, [("direction", "Edges", "choice", ROBERTS_DIRECTIONS, "All")] + _EDGE_SPECS[1:]),
+    "Laplacian of Gaussian": (log_edges, [("sigma", "Size (σ)", 0.5, 10.0, 2.0, 0.1),
+                                          ("strength", "Strength %", 10, 500, 100, 5),
+                                          ("look", "Look", "choice", EDGE_LOOKS, "White on black")]),
+    "Sketch Edges": (sketch_edges, [("width", "Line width", 1, 50, 8, 1), ("darkness", "Darkness", 0.5, 5.0, 2.0, 0.1),
+                                    ("color", "Color", "choice", SKETCH_COLORS, "Gray")]),
     "Smooth": (smooth, []),
     "Median Blur": (median_blur, [("size", "Size", 3, 31, 5, 2)]),
     "Bilateral Blur": (bilateral_blur, [("radius", "Radius", 1, 15, 5, 1), ("edges", "Edge keeping", 1, 150, 50, 1)]),
@@ -773,7 +916,7 @@ FILTER_GROUPS = {
     "Blurs": ["Gaussian Blur", "Median Blur", "Bilateral Blur", "Motion Blur", "Lens Blur", "Radial Blur",
               "Box Blur"],
     "Sharpening": ["Sharpen", "Unsharp Mask", "High Pass", "Laplacian Sharpening", "Clarity Boost"],
-    "Edges and Texture": ["Find Edges", "Contour", "Emboss"],
+    "Edge Detections": ["Sobel", "Scharr", "Canny", "Prewitt", "Roberts", "Laplacian of Gaussian", "Sketch Edges"],
 }
 
 EFFECTS = {
