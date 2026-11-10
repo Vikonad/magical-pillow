@@ -641,6 +641,23 @@ Notes on the Texture and Pattern group:
   become bright discs) with an aperture-shaped kernel (`_kernel_shape`: circle,
   hexagon, heart, star), on a smaller copy when the radius is big.
 
+Notes on the Color Effects group:
+
+- Most map brightness through a lookup table (`imageops._gradient`, 1024 steps) built
+  once per call: gradient map, duotone/tritone, sepia variants, thermal, night vision.
+  Presets are dicts of color stops (`GRADIENT_MAPS`, `DUOTONE_PRESETS`,
+  `SEPIA_VARIANTS`, `THERMAL_PALETTES`); "Custom" uses the color parameters.
+- `_stretch` is auto levels from percentiles of a fixed sample (duotone, thermal), so
+  the colors use the whole gradient whatever the picture's exposure.
+- Infrared guesses what reflects infrared: `_foliage_sky` finds leaves by hue (green
+  relative to the pixel's own green, so dark leaves in shade count too) and blue sky.
+  Leaves turn bright, sky dark; Aerochrome then puts infrared → red, red → green,
+  green → blue, like the color infrared film.
+- Hue work uses OpenCV's float HSV (`_hsv`, `_rgb_from_hsv`). Color Shift Cycling turns
+  the hue by position (across, rings, spiral) or brightness and then restores each
+  pixel's brightness, so the picture stays readable.
+- Thermal and night vision add seeded sensor noise.
+
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters

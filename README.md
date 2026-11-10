@@ -49,6 +49,9 @@ Requires Python 3.10+.
   - *Texture and Pattern*: halftone dots (black, CMYK, color), hatch shading, paper
     texture, canvas texture, embroidery (cross-stitch, satin stitch), cracked glass, snow,
     rain, bokeh background blur
+  - *Color Effects*: gradient map, duotone / tritone, infrared, thermal camera, night
+    vision, sepia variants (selenium, gold, platinum, cyanotype…), psychedelic colors,
+    color shift cycling
   - *Other*: pixelate, add noise, vignette
 - **Transformations**: rotate, flip, resize image, canvas size, crop to selection
 - Clipboard: cut / copy / copy merged / paste as new layer

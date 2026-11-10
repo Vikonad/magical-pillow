@@ -1529,6 +1529,304 @@ def bokeh_blur(pim, center_x=50, center_y=50, focus=25, transition=40, blur=2.0,
     return _rgb_image(fn)(pim)
 
 
+# --------------------------------------------------------------------------- color effects
+# Recolorings. Most map each pixel's brightness (or hue) to new colors through a lookup
+# table (imageops._gradient / _map_luma); hue work uses OpenCV's float HSV (H in 0..360).
+# `amount` (%) mixes the result with the original.
+
+def _mix(a, out, amount):
+    k = amount / 100
+    return a + (out - a) * k if k != 1 else out
+
+
+def _hsv(a):
+    return _cv().cvtColor(np.ascontiguousarray(a, np.float32), _cv().COLOR_RGB2HSV)
+
+
+def _rgb_from_hsv(hsv):
+    return _cv().cvtColor(np.ascontiguousarray(hsv, np.float32), _cv().COLOR_HSV2RGB)
+
+
+def _stretch(x, low=0.5, high=99.5):
+    """Spread x so its darkest `low` % maps to 0 and brightest `high` % to 1 (auto levels,
+    measured on a fixed sample so it is fast and always the same)."""
+    flat = x.ravel()
+    sample = flat[:: max(1, flat.size // 200000)]
+    lo, hi = np.percentile(sample, [low, high])
+    return np.clip((x - lo) / max(float(hi - lo), 1e-3), 0, 1)
+
+
+GRADIENT_MAPS = {
+    "Sunset": ["#1a0b3d", "#7a1f5c", "#e0533d", "#ffb347", "#fff4c2"],
+    "Ocean": ["#03111f", "#0b3d6b", "#1f8fa8", "#7fd6c8", "#f2fff9"],
+    "Purple–gold": ["#160830", "#5b2a86", "#b55a8e", "#f2a541", "#fff3c4"],
+    "Forest": ["#0b1a0e", "#1e4d2b", "#6b8f3a", "#c9c27a", "#f6f1d8"],
+    "Fire": ["#000000", "#4a0505", "#b3200b", "#f27b0c", "#ffe066", "#ffffff"],
+    "Cyberpunk": ["#0a0221", "#3d0b6b", "#e01a8a", "#18d6e8", "#e8fdff"],
+    "Pastel": ["#5c5470", "#a28fc7", "#f2a7c3", "#ffd6a5", "#fdffe6"],
+    "Custom": None,
+}
+
+
+def gradient_map(pim, gradient="Sunset", shadows="#1d2b53", midtones="#c05a3c", highlights="#fff1d6",
+                 reverse="No", amount=100):
+    """Gradient map: every pixel takes the color at its brightness along a gradient
+    (darkest → first color, brightest → last). "Custom" uses the three colors below."""
+    stops = GRADIENT_MAPS[gradient] or [shadows, midtones, highlights]
+    lut = io._gradient(stops[::-1] if reverse == "Yes" else stops, 1024)
+    return _rgb_image(lambda a: _mix(a, io._map_luma(a, lut), amount))(pim)
+
+
+DUOTONE_PRESETS = {
+    "Custom": None,
+    "Blue & pink": ["#1a1a6e", "#ff6fae"],
+    "Navy & gold": ["#0d1b3d", "#f4c542"],
+    "Green & yellow": ["#0f3d2e", "#e8f55b"],
+    "Red & cream": ["#7a0a14", "#fbeedd"],
+    "Purple & orange": ["#2e0f52", "#ff9442"],
+    "Teal, coral & cream": ["#0b3c49", "#ef6f5e", "#fbf1df"],
+    "Plum, rose & gold": ["#2b0f2f", "#c85a7c", "#f6d58e"],
+}
+DUOTONE_MODES = ["Duotone", "Tritone"]
+
+
+def duotone(pim, preset="Blue & pink", mode="Duotone", dark="#1a1a6e", middle="#c05a3c", light="#ff6fae",
+            contrast=20, amount=100):
+    """Duotone / tritone: the picture in two (or three) inks, like a two-color print or
+    a poster. The darkest parts get the dark color, the lightest the light one. Presets
+    pick the colors; "Custom" uses the colors below (`middle` only for Tritone)."""
+    cols = DUOTONE_PRESETS[preset]
+    if cols is None:
+        cols = [dark, middle, light] if mode == "Tritone" else [dark, light]
+    lut = io._gradient(cols, 1024)
+
+    def fn(a):
+        lum = _stretch(_luma(a), 0.5, 99.5)
+        c = contrast / 100
+        lum = lum + (_smoothstep(0, 1, lum) - lum) * c * 2 if c > 0 else lum
+        lum = np.clip(lum, 0, 1)
+        idx = (lum * (len(lut) - 1) + 0.5).astype(np.intp)
+        return _mix(a, lut[idx], amount)
+    return _rgb_image(fn)(pim)
+
+
+INFRARED_STYLES = ["Black and white", "Aerochrome (red)", "Blue sky, golden leaves"]
+
+
+def _foliage_sky(a):
+    """How much each pixel looks like leaves (green) or sky (blue), 0..1. Real infrared
+    photos depend on this: leaves reflect infrared strongly, clear sky very little."""
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    # by hue, not by amount: dark leaves in shade count as much as sunny ones
+    green = (g - np.maximum(r * 0.9, b)) / np.maximum(g, 0.03)
+    leaves = _smoothstep(0.02, 0.2, green) * _smoothstep(0.02, 0.08, g)
+    sky = _smoothstep(0.02, 0.15, b - np.maximum(r, g * 0.95)) * _smoothstep(0.2, 0.5, b)
+    return _gauss(leaves, 1.0), _gauss(sky, 1.5)
+
+
+def infrared(pim, style="Black and white", foliage=70, glow=40, amount=100):
+    """Infrared film look: leaves and grass glow white (or red, or gold) and blue sky turns
+    dark — what an infrared camera sees. `glow` adds the soft halo infrared film has
+    around bright areas."""
+    def fn(a):
+        h, w = a.shape[:2]
+        leaves, sky = _foliage_sky(a)
+        lum = _luma(a)
+        f = foliage / 100
+        base = lum * (1 - 0.6 * sky)
+        lit = np.clip(0.62 + lum * 1.4, 0, 1)                  # leaves: bright, keeping their detail
+        ir = base + (lit - base) * leaves * f
+        if glow:
+            ir = 1 - (1 - ir) * (1 - _soft_blur(ir, min(w, h) * 0.006) * glow / 100 * 0.6)
+        if style == "Black and white":
+            out = np.repeat(ir[..., None], 3, -1)
+            out = _smoothstep(0, 1, out) * 0.4 + out * 0.6          # a bit of extra contrast
+        elif style == "Aerochrome (red)":
+            # color infrared film: infrared → red, red → green, green → blue
+            out = np.stack([ir, a[..., 0], a[..., 1]], -1)
+        else:
+            # "720 nm with channel swap": warm cream leaves, deep blue sky, the rest muted
+            out = np.repeat(lum[..., None], 3, -1) * np.float32([1.04, 1.0, 0.94])
+            out = out + (ir[..., None] * _rgb01("#f7d999") - out) * (leaves * f)[..., None]
+            out = out + ((0.25 + 0.6 * lum)[..., None] * _rgb01("#2f6fd6") - out) * sky[..., None]
+        return _mix(a, out, amount)
+    return _rgb_image(fn)(pim)
+
+
+THERMAL_PALETTES = {
+    "Iron": ["#000010", "#2b0a6b", "#8c1a8c", "#e0402a", "#ff9a1a", "#ffe066", "#ffffff"],
+    "Rainbow": ["#000080", "#0050ff", "#00d4ff", "#00ff60", "#ffff00", "#ff6000", "#ff0000", "#ffffff"],
+    "White hot": ["#000000", "#ffffff"],
+    "Black hot": ["#ffffff", "#000000"],
+    "Arctic": ["#03045e", "#0077b6", "#48cae4", "#ffd166", "#ff7b00", "#ffffff"],
+    "Lava": ["#000000", "#3d0c02", "#9e1a00", "#ff5a00", "#ffd000", "#fffbe0"],
+}
+THERMAL_HEAT = ["Brightness", "Warm colors"]
+
+
+def thermal(pim, palette="Iron", heat="Warm colors", softness=40, contrast=50, seed=None):
+    """Thermal camera: "temperature" shown as false colors (hot = bright end of the
+    palette). Real heat can't be seen in a photo, so it is guessed from brightness, or
+    from brightness plus warm colors (skin, lights). `softness` blurs it like a
+    low-resolution heat sensor; a little sensor noise is added."""
+    lut = io._gradient(THERMAL_PALETTES[palette], 1024)
+
+    def fn(a):
+        h, w = a.shape[:2]
+        rng = np.random.default_rng(seed)
+        t = _luma(a)
+        if heat == "Warm colors":
+            r, g, b = a[..., 0], a[..., 1], a[..., 2]
+            t = t * 0.6 + np.clip(r - b, 0, 1) * 0.5 + np.clip(r - g, 0, 1) * 0.3
+        sig = softness / 100 * min(w, h) * 0.006
+        if sig > 0.3:
+            t = _soft_blur(t, sig)
+        t = _stretch(t, 1 + contrast / 25, 99.5 - contrast / 50)
+        t = np.clip(t + rng.standard_normal(t.shape, dtype=np.float32) * 0.012, 0, 1)
+        return lut[(t * (len(lut) - 1) + 0.5).astype(np.intp)]
+    return _rgb_image(fn)(pim)
+
+
+NIGHT_SCOPES = ["None", "Circle", "Binoculars"]
+
+
+def night_vision(pim, gain=40, noise=40, scope="Circle", scan_lines=30, seed=None):
+    """Night vision goggles: the picture brightened a lot (`gain`) and shown in green
+    phosphor, with grainy noise, glowing highlights, scan lines and an optional round
+    scope or binocular frame."""
+    lut = io._gradient(["#000400", "#06330a", "#1f9a26", "#7dff6a", "#e9ffe0"], 1024)
+
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        rng = np.random.default_rng(seed)
+        unit = _unit(w, h)
+        lum = _luma(a)
+        lum = 1 - (1 - np.clip(lum, 0, 1)) ** (1 + gain / 40)          # lift the dark parts
+        lum = _gauss(lum, max(0.5, unit * 1.2))                        # image tubes are soft
+        lum = 1 - (1 - lum) * (1 - _soft_blur(np.clip(lum - 0.75, 0, 1) * 3, unit * 15) * 0.5)   # bloom
+        grain = cv2.resize(rng.standard_normal((max(1, round(h / max(1, unit * 2))), max(1, round(w / max(1, unit * 2)))),
+                                               dtype=np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+        lum = lum + grain * noise / 100 * 0.12 * (0.4 + lum)
+        if scan_lines:
+            period = max(2.0, unit * 4)
+            ys = np.arange(h, dtype=np.float32)[:, None]
+            lum = lum * (1 - scan_lines / 100 * 0.25 * (0.5 + 0.5 * np.cos(ys * 2 * np.pi / period)))
+        # dark at the edges, like the lens of the goggles
+        _, _, dx, dy, _, _ = _grid(w, h)
+        if scope == "None":
+            r = np.sqrt((dx / (w / 2)) ** 2 + (dy / (h / 2)) ** 2)
+            frame = 1 - 0.5 * _smoothstep(0.6, 1.5, r)
+        else:
+            R = min(w, h) * 0.48
+            if scope == "Circle":
+                r = np.sqrt(dx * dx + dy * dy) / R
+            else:
+                ox = min(w * 0.22, R * 0.75)
+                r = np.minimum(np.sqrt((dx - ox) ** 2 + dy * dy), np.sqrt((dx + ox) ** 2 + dy * dy)) / R
+            frame = (1 - _smoothstep(0.96, 1.0, r)) * (1 - 0.45 * _smoothstep(0.5, 1.0, r))
+        lum = np.clip(lum * frame, 0, 1)
+        return lut[(lum * (len(lut) - 1) + 0.5).astype(np.intp)]
+    return _rgb_image(fn)(pim)
+
+
+# (shadow, middle, highlight) colors of each toning
+SEPIA_VARIANTS = {
+    "Classic sepia": ["#1c120a", "#8f6640", "#f4e4c8"],
+    "Warm brown": ["#200e04", "#9a5a2a", "#f7dcb4"],
+    "Selenium (rose)": ["#1d0f14", "#7d5560", "#f0e2df"],
+    "Gold toning": ["#18130a", "#8a7444", "#fbf0cf"],
+    "Platinum": ["#16140f", "#787266", "#f2efe7"],
+    "Cyanotype": ["#04193a", "#245c99", "#e8f1fa"],
+    "Copper": ["#1c0a05", "#a3542c", "#fbe0c9"],
+    "Green tea": ["#0e140a", "#5f6e42", "#eef0d8"],
+}
+
+
+def sepia_variants(pim, variant="Classic sepia", amount=100, fade=15, contrast=0):
+    """Old-photo tonings: the picture in black and white, then toned like the chemical
+    baths photographers used — sepia, selenium, gold, platinum, cyanotype (blueprint
+    blue) and more. `fade` lifts the blacks like a faded print."""
+    lut = io._gradient(SEPIA_VARIANTS[variant], 1024)
+
+    def fn(a):
+        lum = np.clip(_luma(a), 0, 1)
+        c = contrast / 100
+        lum = np.clip(lum + (_smoothstep(0, 1, lum) - lum) * c * 2, 0, 1) if c > 0 else 0.5 + (lum - 0.5) * (1 + c)
+        lum = fade / 100 * 0.25 + lum * (1 - fade / 100 * 0.3)
+        return _mix(a, lut[(np.clip(lum, 0, 1) * 1023 + 0.5).astype(np.intp)], amount)
+    return _rgb_image(fn)(pim)
+
+
+PSYCHEDELIC_STYLES = ["Rainbow bands", "Hue waves", "Acid"]
+
+
+def psychedelic(pim, style="Rainbow bands", bands=3.0, shift=0, waves=8.0, amount=100):
+    """Psychedelic colors, like a 60s poster. "Rainbow bands": brightness turns into
+    repeating rainbow bands. "Hue waves": the colors flow in waves across the picture.
+    "Acid": each color channel is folded over at a different point (solarized), then
+    fully saturated."""
+    def fn(a):
+        h, w = a.shape[:2]
+        hsv = _hsv(a)
+        lum = _luma(a)
+        if style == "Rainbow bands":
+            hsv[..., 0] = (lum * bands * 360 + shift) % 360
+            hsv[..., 1] = 0.85 + 0.15 * hsv[..., 1]
+            hsv[..., 2] = 0.35 + 0.65 * _smoothstep(0, 0.8, hsv[..., 2])
+            out = _rgb_from_hsv(hsv)
+        elif style == "Hue waves":
+            xs = np.arange(w, dtype=np.float32)[None, :] / max(w, h)
+            ys = np.arange(h, dtype=np.float32)[:, None] / max(w, h)
+            wave = np.sin((xs + 0.5 * np.sin(ys * waves * 2)) * waves * 2 * np.pi) \
+                + np.sin((ys + 0.5 * np.sin(xs * waves * 1.6)) * waves * 2 * np.pi)
+            hsv[..., 0] = (hsv[..., 0] + wave * 90 + lum * bands * 120 + shift) % 360
+            hsv[..., 1] = np.clip(hsv[..., 1] * 1.6 + 0.35, 0, 1)
+            out = _rgb_from_hsv(hsv)
+        else:
+            fold = np.float32([0.35, 0.5, 0.65])                        # where each channel folds
+            ph = (a * bands + fold + shift / 360) % 1.0
+            out = np.abs(ph * 2 - 1)                                    # a triangle wave: folds back
+            hsv2 = _hsv(out)
+            hsv2[..., 1] = np.clip(hsv2[..., 1] * 1.5 + 0.2, 0, 1)
+            hsv2[..., 2] = np.clip(hsv2[..., 2] * 1.1, 0, 1)
+            out = _rgb_from_hsv(hsv2)
+        return _mix(a, out, amount)
+    return _rgb_image(fn)(pim)
+
+
+CYCLE_MODES = ["Across the picture", "Rings", "Brightness", "Spiral"]
+
+
+def color_cycle(pim, mode="Across the picture", cycles=1.0, angle=0, offset=0, center_x=50, center_y=50,
+                saturation=0):
+    """Color shift cycling: the colors' hues are turned around the color wheel by a
+    different amount in different places — across the picture (at `angle`), in rings or a
+    spiral around a center, or by brightness. One cycle is one full turn of the wheel.
+    Brightness is kept, so the picture stays readable."""
+    def fn(a):
+        h, w = a.shape[:2]
+        _, _, dx, dy, _, _ = _grid(w, h, center_x, center_y)
+        L = float(np.hypot(w, h))
+        if mode == "Across the picture":
+            t = np.radians(angle)
+            pos = (dx * np.float32(np.cos(t)) - dy * np.float32(np.sin(t))) / L + 0.5
+        elif mode == "Rings":
+            pos = np.sqrt(dx * dx + dy * dy) / (L / 2)
+        elif mode == "Spiral":
+            pos = np.arctan2(dy, dx) / (2 * np.pi) + np.sqrt(dx * dx + dy * dy) / (L / 2)
+        else:
+            pos = _luma(a)
+        hsv = _hsv(a)
+        hsv[..., 0] = (hsv[..., 0] + pos * cycles * 360 + offset) % 360
+        hsv[..., 1] = np.clip(hsv[..., 1] * (1 + saturation / 100), 0, 1)
+        out = _rgb_from_hsv(hsv)
+        # keep each pixel's brightness (hue turns change it: yellow is brighter than blue)
+        out *= (_luma(a) / np.maximum(_luma(out), 1e-3))[..., None]
+        return out
+    return _rgb_image(fn)(pim)
+
+
 # --------------------------------------------------------------------------- registry
 # name: (function, parameter specs) — specs as in widgets.ParamSliders.
 EFFECTS = {
@@ -1630,6 +1928,38 @@ EFFECTS = {
                                            ("focus", "Sharp area %", 0, 150, 25, 1), ("transition", "Transition %", 0, 100, 40, 1),
                                            ("blur", "Blur %", 0.2, 10.0, 2.0, 0.1), ("highlights", "Bright discs %", 0, 100, 50, 1),
                                            ("shape", "Disc shape", "choice", BOKEH_SHAPES, "Circle")]),
+    # Color Effects
+    "Gradient Map Coloring": (gradient_map, [("gradient", "Gradient", "choice", list(GRADIENT_MAPS), "Sunset"),
+                                             ("shadows", "Custom: dark", "color", "#1d2b53"),
+                                             ("midtones", "Custom: middle", "color", "#c05a3c"),
+                                             ("highlights", "Custom: light", "color", "#fff1d6"),
+                                             ("reverse", "Reverse", "choice", ["No", "Yes"], "No"),
+                                             ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Duotone / Tritone": (duotone, [("preset", "Colors", "choice", list(DUOTONE_PRESETS), "Blue & pink"),
+                                    ("mode", "Custom: inks", "choice", DUOTONE_MODES, "Duotone"),
+                                    ("dark", "Custom: dark", "color", "#1a1a6e"), ("middle", "Custom: middle", "color", "#c05a3c"),
+                                    ("light", "Custom: light", "color", "#ff6fae"),
+                                    ("contrast", "Contrast %", 0, 100, 20, 1), ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Infrared Simulation": (infrared, [("style", "Style", "choice", INFRARED_STYLES, "Black and white"),
+                                       ("foliage", "Glowing leaves %", 0, 100, 70, 1), ("glow", "Halo %", 0, 100, 40, 1),
+                                       ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Thermal Camera": (thermal, [("palette", "Palette", "choice", list(THERMAL_PALETTES), "Iron"),
+                                 ("heat", "Heat from", "choice", THERMAL_HEAT, "Warm colors"),
+                                 ("softness", "Softness %", 0, 100, 40, 1), ("contrast", "Contrast %", 0, 100, 50, 1)]),
+    "Night Vision": (night_vision, [("gain", "Brightness gain %", 0, 100, 40, 1), ("noise", "Noise %", 0, 100, 40, 1),
+                                    ("scope", "Frame", "choice", NIGHT_SCOPES, "Circle"),
+                                    ("scan_lines", "Scan lines %", 0, 100, 30, 1)]),
+    "Sepia Variants": (sepia_variants, [("variant", "Toning", "choice", list(SEPIA_VARIANTS), "Classic sepia"),
+                                        ("amount", "Amount %", 0, 100, 100, 1), ("fade", "Fade %", 0, 100, 15, 1),
+                                        ("contrast", "Contrast %", -50, 100, 0, 1)]),
+    "Psychedelic Colors": (psychedelic, [("style", "Style", "choice", PSYCHEDELIC_STYLES, "Rainbow bands"),
+                                         ("bands", "Bands", 0.5, 10.0, 3.0, 0.5), ("shift", "Hue shift °", 0, 360, 0, 5),
+                                         ("waves", "Waves", 1.0, 30.0, 8.0, 0.5), ("amount", "Amount %", 0, 100, 100, 1)]),
+    "Color Shift Cycling": (color_cycle, [("mode", "Shift by", "choice", CYCLE_MODES, "Across the picture"),
+                                          ("cycles", "Cycles", -10.0, 10.0, 1.0, 0.1), ("angle", "Angle °", -180, 180, 0, 1),
+                                          ("offset", "Start hue °", 0, 360, 0, 5),
+                                          ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1),
+                                          ("saturation", "Saturation %", -100, 100, 0, 1)]),
     # Older effects (until their groups replace them)
     "Pixelate": (io.pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (io.add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -1647,4 +1977,6 @@ EFFECT_GROUPS = {
                    "Mirror Warp", "Glitch / Datamosh"],
     "Texture and Pattern": ["Halftone Dots", "Hatch Shading", "Paper Texture Overlay", "Canvas Texture",
                             "Embroidery Stitch", "Cracked Glass", "Snow", "Rain", "Bokeh Background Blur"],
+    "Color Effects": ["Gradient Map Coloring", "Duotone / Tritone", "Infrared Simulation", "Thermal Camera",
+                      "Night Vision", "Sepia Variants", "Psychedelic Colors", "Color Shift Cycling"],
 }
