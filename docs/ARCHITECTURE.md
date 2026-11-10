@@ -597,6 +597,23 @@ Notes on the Light and Glow group:
   wall of rays), convolved with 2–4 fading lines through the center.
 - Light Leak: 5 random soft blobs plus an edge wash, from the seed.
 
+Notes on the Distortion group:
+
+- Distortions move pixels, so transparency moves too: they run on premultiplied RGBA
+  (`imageops._premultiplied`) and sample it with `cv2.remap` (`_remap`). A map gives,
+  for each output pixel, the source position to read; borders reflect, or are
+  transparent where the picture should end (circular fish-eye, page curl).
+- Twirl turns by angle × (1 − r/R)² inside the radius; Swirl by strength × e^(−r/R)
+  everywhere. Bulge/Pinch reads from radius rn^(1+e) inside the circle (1 at the rim,
+  so no jump). Fish-eye is equidistant: source radius = tan(rn·θ)/tan(θ).
+- Page Curl rolls the paper past an axis onto a cylinder: paper at distance s shows at
+  u = R sin(s/R), then lies flat upside down (u = πR − s). Four layers (flat page,
+  front of roll, back of roll, flap) composited with "over"; the back is paper color
+  with a faint see-through gray, and the flap shadows the page. ~2.5 s on 12 MP (four
+  full-size remaps), the slowest of the group; the rest are 0.1–0.6 s.
+- Glitch / Datamosh use the seed: shifted slices, channel swaps, red/blue split, scan
+  lines; or blocks copied along per-row motion vectors from the result so far (smears).
+
 They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters

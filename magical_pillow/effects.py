@@ -758,6 +758,327 @@ def light_leak(pim, style="Warm", side="Left", amount=60, size=50, seed=None):
     return _rgb_image(fn)(pim)
 
 
+# --------------------------------------------------------------------------- distortion
+# Distortions move pixels, so the transparency must move with them: these work on
+# premultiplied RGBA (imageops._premultiplied: uint8 H×W×4) and sample it with
+# cv2.remap. A "map" says, for every output pixel, where in the source to read from.
+# Positions are % of the area, sizes % of its shorter side (like light and glow).
+
+def _grid(w, h, center_x=50, center_y=50):
+    """Pixel coordinates (xs, ys) and their offsets from the center (dx, dy), float32."""
+    xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    cx, cy = (w - 1) * center_x / 100, (h - 1) * center_y / 100
+    return xs, ys, xs - cx, ys - cy, cx, cy
+
+
+_BORDERS = {"reflect": 2, "replicate": 1, "transparent": 0}   # cv2.BORDER_* values
+
+
+def _remap(a, mx, my, border="reflect"):
+    cv2 = _cv()
+    return cv2.remap(a, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LINEAR,
+                     borderMode=_BORDERS[border], borderValue=(0, 0, 0, 0))
+
+
+def _shade(a, light):
+    """Multiply the colors (not alpha) of premultiplied RGBA by `light`; result clamped to
+    0..alpha so it stays a valid premultiplied pixel."""
+    out = a.astype(np.float32)
+    out[..., :3] *= light[..., None]
+    np.minimum(out[..., :3], out[..., 3:4], out=out[..., :3])
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
+RIPPLE_STYLES = ["Ripples", "Waves"]
+
+
+def ripple(pim, style="Ripples", amplitude=1.0, wavelength=6.0, center_x=50, center_y=50, angle=0, shading=30):
+    """Water ripples: rings spreading from (center X, center Y) like a drop in a pond, or
+    "Waves": parallel waves at `angle`. Amplitude and wavelength are % of the shorter
+    side; `shading` lights the slopes of the waves."""
+    def fn(a):
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, cx, cy = _grid(w, h, center_x, center_y)
+        unit = min(w, h) / 100
+        amp, lam = amplitude * unit, max(1.0, wavelength * unit)
+        if style == "Ripples":
+            r = np.sqrt(dx * dx + dy * dy)
+            ph = 2 * np.pi * r / lam
+            fade = 1 / (1 + r / (lam * 8))                     # rings calm down far away
+            off = np.sin(ph) * amp * fade
+            r = np.maximum(r, 1e-3)
+            mx, my = xs + dx / r * off, ys + dy / r * off
+            slope = np.cos(ph) * fade
+        else:
+            t = np.radians(angle)
+            u = xs * np.cos(t) + ys * np.sin(t)                 # along the wave direction
+            ph = 2 * np.pi * u / lam
+            # two waves of different lengths look more like water than one clean sine
+            off = (np.sin(ph) + 0.4 * np.sin(ph * 2.3 + 1.7)) * amp / 1.4
+            mx, my = xs + np.cos(t) * off, ys + np.sin(t) * off
+            slope = (np.cos(ph) + 0.4 * 2.3 * np.cos(ph * 2.3 + 1.7)) / 2.5
+        out = _remap(a, mx, my)
+        if shading:
+            out = _shade(out, 1 + slope * (shading / 100) * min(1.0, amp / lam * 6) * 0.6)
+        return out
+    return io._premultiplied(fn)(pim)
+
+
+def twirl(pim, angle=180, radius=40, center_x=50, center_y=50):
+    """Twirl: turn the picture around (center X, center Y), most at the center and not at
+    all at the edge of the circle (`radius` % of the shorter side). Negative = clockwise."""
+    def fn(a):
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, cx, cy = _grid(w, h, center_x, center_y)
+        R = max(1.0, min(w, h) * radius / 100)
+        r = np.sqrt(dx * dx + dy * dy)
+        k = np.clip(1 - r / R, 0, 1) ** 2                    # 1 at the center → 0 at the edge
+        t = np.radians(angle) * k
+        c, s_ = np.cos(t), np.sin(t)
+        return _remap(a, cx + dx * c - dy * s_, cy + dx * s_ + dy * c)
+    return io._premultiplied(fn)(pim)
+
+
+def swirl(pim, strength=4.0, radius=30, center_x=50, center_y=50):
+    """Swirl: a whirlpool that drags the whole picture into a spiral around the center;
+    it turns fastest at the middle and fades out slowly (`radius` % of the shorter side
+    sets how far). Negative strength turns the other way."""
+    def fn(a):
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, cx, cy = _grid(w, h, center_x, center_y)
+        R = max(1.0, min(w, h) * radius / 100)
+        r = np.sqrt(dx * dx + dy * dy)
+        t = strength * np.exp(-r / R)                        # radians; never quite stops
+        c, s_ = np.cos(t), np.sin(t)
+        return _remap(a, cx + dx * c - dy * s_, cy + dx * s_ + dy * c)
+    return io._premultiplied(fn)(pim)
+
+
+STRETCH_DIRECTIONS = ["Down", "Up", "Right", "Left"]
+
+
+def pixel_stretch(pim, direction="Down", position=50, length=100):
+    """Pixel stretch (glitch art): one row (or column) at `position` % is smeared out
+    towards the edge, `length` % of the way, as long streaks of its colors."""
+    def fn(a):
+        h, w = a.shape[:2]
+        out = a.copy()
+        if direction in ("Down", "Up"):
+            p = min(h - 1, int((h - 1) * position / 100))
+            if direction == "Down":
+                end = p + int((h - p) * length / 100)
+                out[p:end] = a[p]
+            else:
+                start = p - int(p * length / 100)
+                out[start:p + 1] = a[p]
+        else:
+            p = min(w - 1, int((w - 1) * position / 100))
+            if direction == "Right":
+                end = p + int((w - p) * length / 100)
+                out[:, p:end] = a[:, p:p + 1]
+            else:
+                start = p - int(p * length / 100)
+                out[:, start:p + 1] = a[:, p:p + 1]
+        return out
+    return io._premultiplied(fn)(pim)
+
+
+FISHEYE_SHAPES = ["Full frame", "Circle"]
+
+
+def fisheye(pim, strength=60, shape="Full frame"):
+    """Fish-eye lens: the middle is magnified and bulges out, the edges are squeezed.
+    "Circle" crops to a round image, like a circular fish-eye lens."""
+    def fn(a):
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, cx, cy = _grid(w, h)
+        circle = shape == "Circle"
+        R = min(cx, cy) if circle else np.hypot(cx, cy)      # radius that maps to itself
+        R = max(R, 1.0)
+        rn = np.sqrt(dx * dx + dy * dy) / R
+        # Equidistant fish-eye: an output radius stands for a view angle; the source
+        # radius is that angle's tan, scaled so radius 1 stays at 1.
+        th = np.radians(max(1.0, strength) * 0.8)            # up to 80° half view
+        src = np.tan(np.minimum(rn, 1.5) * th) / np.tan(th)
+        k = np.where(rn > 1e-6, src / np.maximum(rn, 1e-6), 1 / th * np.tan(th) ** -1 * th)
+        k = np.where(rn > 1e-6, k, th / np.tan(th))
+        out = _remap(a, cx + dx * k, cy + dy * k, "transparent" if circle else "reflect")
+        if circle:
+            edge = np.clip((1 - rn) * R + 0.5, 0, 1)          # 1-px soft rim
+            out = (out.astype(np.float32) * edge[..., None] + 0.5).astype(np.uint8)
+        return out
+    return io._premultiplied(fn)(pim)
+
+
+def bulge_pinch(pim, amount=50, radius=40, center_x=50, center_y=50):
+    """Bulge (positive) swells the circle around the center like a magnifying glass;
+    pinch (negative) squeezes it inwards. Outside the circle nothing moves."""
+    def fn(a):
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, cx, cy = _grid(w, h, center_x, center_y)
+        R = max(1.0, min(w, h) * radius / 100)
+        rn = np.sqrt(dx * dx + dy * dy) / R
+        # source radius = rn^(1+e): e > 0 magnifies the middle, e < 0 shrinks it; at the
+        # rim (rn = 1) it is 1 either way, so the edge of the circle doesn't jump.
+        e = amount / 100 * (1.0 if amount > 0 else 0.6)
+        k = np.where(rn < 1, np.power(np.maximum(rn, 1e-6), e), 1.0)
+        return _remap(a, cx + dx * k, cy + dy * k)
+    return io._premultiplied(fn)(pim)
+
+
+CURL_CORNERS = ["Bottom right", "Bottom left", "Top right", "Top left"]
+
+
+def page_curl(pim, corner="Bottom right", amount=30, radius=8, back="#f4f1ea"):
+    """Page curl: a corner of the picture peels up and rolls over, showing the back of
+    the page (`back` color). The uncovered area becomes transparent. `amount` is how far
+    along the diagonal it is curled; `radius` (% of the shorter side) is the roll's size."""
+    def fn(a):
+        cv2 = _cv()
+        h, w = a.shape[:2]
+        xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+        right, bottom = "right" in corner, "Bottom" in corner
+        C = np.array([w - 1 if right else 0, h - 1 if bottom else 0], np.float32)
+        d = np.array([w if right else -w, h if bottom else -h], np.float32)
+        d /= np.linalg.norm(d)                                 # from the page towards the corner
+        diag = float(np.hypot(w, h))
+        R = max(1.0, min(w, h) * radius / 100)
+        o = C - d * (amount / 100 * diag)                      # a point on the roll's axis
+        # u: distance past the axis, towards the corner. The paper past the axis is
+        # wrapped around a cylinder of radius R lying on the axis: paper at distance s
+        # goes to angle s/R, seen from above at u = R sin(s/R); after half a turn it lies
+        # flat again, upside down, going back over the page (u = πR − s).
+        u = (xs - o[0]) * d[0] + (ys - o[1]) * d[1]
+
+        def layer(s, valid):
+            """Source pixels for paper distance `s` (where `valid`), as premultiplied RGBA."""
+            mx = xs + d[0] * (s - u)
+            my = ys + d[1] * (s - u)
+            lay = _remap(a, mx, my, "transparent").astype(np.float32)
+            lay *= valid[..., None]
+            return lay
+
+        def over(top, below):
+            return top + below * (1 - top[..., 3:4] / 255)
+
+        flat = a.astype(np.float32) * (u < 0)[..., None]
+        uc = np.clip(u / R, -1, 1)
+        on_cyl = (u >= 0) & (u <= R)
+        phi_f = np.arcsin(uc)                                  # front of the roll: 0..π/2
+        front = layer(R * phi_f, on_cyl)
+        front[..., :3] *= (1 - 0.45 * (phi_f / (np.pi / 2)) ** 2)[..., None]   # turns away from the light
+        phi_b = np.pi - phi_f                                  # back of the roll: π/2..π
+        back_c = layer(R * phi_b, on_cyl)
+        back_f = layer(np.pi * R - u, u < 0)                   # flap lying back over the page
+        paper = _rgb01(back) * 255
+        for lay, light in ((back_c, 0.7 + 0.3 * np.sin(phi_b)), (back_f, np.full_like(u, 0.97))):
+            # The back of the page: paper color with a faint see-through of the picture.
+            al = lay[..., 3:4] / 255
+            gray = _luma(lay[..., :3] / np.maximum(al, 1e-3))[..., None]
+            lay[..., :3] = (paper * 0.88 + gray * 0.12) * al * light[..., None]
+        # The flap casts a soft shadow on the page under it.
+        cover = (back_f[..., 3] + back_c[..., 3]) / 255
+        shadow = _gauss(np.clip(cover, 0, 1), max(1.0, R * 0.5))
+        flat[..., :3] *= (1 - 0.45 * shadow)[..., None]
+        out = over(back_f, over(back_c, over(front, flat)))
+        out[..., :3] = np.minimum(out[..., :3], out[..., 3:4])
+        return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+    return io._premultiplied(fn)(pim)
+
+
+MIRROR_MODES = ["Left → right", "Right → left", "Top → bottom", "Bottom → top", "Four-way", "Kaleidoscope"]
+
+
+def mirror_warp(pim, mode="Left → right", position=50, segments=6, rotation=0):
+    """Mirror: one half of the picture reflected onto the other at `position` %, both
+    ways ("Four-way"), or a kaleidoscope of `segments` mirrored wedges around the center."""
+    def fn(a):
+        h, w = a.shape[:2]
+        xs, ys, dx, dy, cx, cy = _grid(w, h, position, position)
+        mx, my = xs, ys
+        px, py = (w - 1) * position / 100, (h - 1) * position / 100
+        if mode in ("Left → right", "Four-way"):
+            mx = np.where(xs > px, 2 * px - xs, xs)
+        elif mode == "Right → left":
+            mx = np.where(xs < px, 2 * px - xs, xs)
+        if mode in ("Top → bottom", "Four-way"):
+            my = np.where(ys > py, 2 * py - ys, ys)
+        elif mode == "Bottom → top":
+            my = np.where(ys < py, 2 * py - ys, ys)
+        if mode == "Kaleidoscope":
+            cx, cy = (w - 1) / 2, (h - 1) / 2
+            dx, dy = xs - cx, ys - cy
+            r = np.sqrt(dx * dx + dy * dy)
+            seg = 2 * np.pi / max(2, int(segments))
+            rot = np.radians(rotation)
+            t = np.mod(np.arctan2(dy, dx) - rot, seg)
+            t = np.where(t > seg / 2, seg - t, t) + rot           # fold every wedge onto the first
+            mx, my = cx + r * np.cos(t), cy + r * np.sin(t)
+        return _remap(a, mx, my)
+    return io._premultiplied(fn)(pim)
+
+
+GLITCH_STYLES = ["Glitch", "Datamosh"]
+
+
+def glitch(pim, style="Glitch", amount=50, block=32, shift=12, seed=None):
+    """Digital glitch. "Glitch": slices of the picture slide sideways, the red and blue
+    channels split apart (`shift` px), a few slices change color. "Datamosh": broken video
+    compression — square blocks (`block` px) are dragged along as smears and some turn
+    into flat or striped blocks."""
+    def fn(a):
+        rng = np.random.default_rng(seed)
+        h, w = a.shape[:2]
+        out = a.copy()
+        k = amount / 100
+        if style == "Glitch":
+            for _ in range(int(4 + 40 * k)):
+                y0 = int(rng.integers(0, h))
+                hh = int(max(1, block * (0.1 + rng.random() * 2.5)))
+                dx = int(rng.normal(0, w * 0.06 * k))
+                out[y0:y0 + hh] = np.roll(out[y0:y0 + hh], dx, axis=1)
+                if rng.random() < 0.25:                            # some slices change color
+                    sl = out[y0:y0 + hh]
+                    perm = rng.permutation(3)
+                    sl[..., :3] = sl[..., :3][..., perm]
+            if shift:
+                s = int(shift)
+                res = out.copy()
+                res[..., 0] = np.roll(out[..., 0], s, axis=1)      # red right, blue left
+                res[..., 2] = np.roll(out[..., 2], -s, axis=1)
+                np.minimum(res[..., :3], res[..., 3:4], out=res[..., :3])
+                out = res
+            # faint scan lines
+            out[::3, :, :3] = (out[::3, :, :3].astype(np.uint16) * 7 // 8).astype(np.uint8)
+            return out
+        # Datamosh: walk the blocks in reading order; a "moshed" block copies the block
+        # its motion vector points at — from the result so far, so smears get longer.
+        b = max(4, int(block))
+        rows, cols = (h + b - 1) // b, (w + b - 1) // b
+        mv = rng.normal(0, 1, (rows, 2))                          # one motion per block row
+        mv = np.cumsum(mv, 0) * 0.3                               # neighbouring rows move alike
+        for by in range(rows):
+            vx, vy = int(np.clip(round(mv[by, 0]), -2, 2)) * b // 2, int(np.clip(round(mv[by, 1]), -1, 1)) * b // 2
+            if vx == 0 and vy == 0:
+                vx = b // 2
+            hits = rng.random(cols) < k * 0.6
+            kinds = rng.random(cols)
+            y0 = by * b
+            y1 = min(h, y0 + b)
+            for bx in np.nonzero(hits)[0]:
+                x0 = bx * b
+                x1 = min(w, x0 + b)
+                sy, sx = y0 - vy, x0 - vx
+                if kinds[bx] < 0.75 and 0 <= sy and sy + (y1 - y0) <= h and 0 <= sx and sx + (x1 - x0) <= w:
+                    out[y0:y1, x0:x1] = out[sy:sy + y1 - y0, sx:sx + x1 - x0]
+                elif kinds[bx] < 0.9:
+                    out[y0:y1, x0:x1] = out[y0:y1, x0:x1].reshape(-1, 4).mean(0).astype(np.uint8)   # flat block
+                else:
+                    out[y0:y1, x0:x1] = out[y0:y0 + 1, x0:x1]       # one row stretched down
+        return out
+    return io._premultiplied(fn)(pim)
+
+
 # --------------------------------------------------------------------------- registry
 # name: (function, parameter specs) — specs as in widgets.ParamSliders.
 EFFECTS = {
@@ -806,6 +1127,29 @@ EFFECTS = {
     "Light Leak": (light_leak, [("style", "Colors", "choice", list(LEAK_STYLES), "Warm"),
                                 ("side", "From", "choice", LEAK_SIDES, "Left"), ("amount", "Amount %", 0, 150, 60, 1),
                                 ("size", "Size %", 10, 150, 50, 1)]),
+    # Distortion
+    "Ripple / Water Waves": (ripple, [("style", "Style", "choice", RIPPLE_STYLES, "Ripples"),
+                                      ("amplitude", "Amplitude %", 0.1, 5.0, 1.0, 0.1),
+                                      ("wavelength", "Wavelength %", 1.0, 50.0, 6.0, 0.5),
+                                      ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1),
+                                      ("angle", "Wave angle °", -180, 180, 90, 1), ("shading", "Shading %", 0, 100, 30, 1)]),
+    "Twirl": (twirl, [("angle", "Angle °", -720, 720, 180, 5), ("radius", "Radius %", 5, 150, 40, 1),
+                      ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1)]),
+    "Swirl": (swirl, [("strength", "Strength", -15.0, 15.0, 4.0, 0.5), ("radius", "Radius %", 5, 150, 30, 1),
+                      ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1)]),
+    "Pixel Stretch": (pixel_stretch, [("direction", "Direction", "choice", STRETCH_DIRECTIONS, "Down"),
+                                      ("position", "Position %", 0, 100, 50, 1), ("length", "Length %", 1, 100, 100, 1)]),
+    "Fish-eye": (fisheye, [("strength", "Strength %", 1, 100, 60, 1), ("shape", "Shape", "choice", FISHEYE_SHAPES, "Full frame")]),
+    "Bulge / Pinch": (bulge_pinch, [("amount", "Pinch ↔ bulge", -100, 100, 50, 1), ("radius", "Radius %", 5, 150, 40, 1),
+                                    ("center_x", "Center X %", 0, 100, 50, 1), ("center_y", "Center Y %", 0, 100, 50, 1)]),
+    "Page Curl": (page_curl, [("corner", "Corner", "choice", CURL_CORNERS, "Bottom right"),
+                              ("amount", "Amount %", 5, 90, 30, 1), ("radius", "Roll size %", 1, 30, 8, 1),
+                              ("back", "Back of page", "color", "#f4f1ea")]),
+    "Mirror Warp": (mirror_warp, [("mode", "Mirror", "choice", MIRROR_MODES, "Left → right"),
+                                  ("position", "Mirror line %", 0, 100, 50, 1), ("segments", "Kaleidoscope pieces", 2, 24, 6, 1),
+                                  ("rotation", "Kaleidoscope turn °", 0, 360, 0, 1)]),
+    "Glitch / Datamosh": (glitch, [("style", "Style", "choice", GLITCH_STYLES, "Glitch"), ("amount", "Amount %", 0, 100, 50, 1),
+                                   ("block", "Block size", 4, 128, 32, 1), ("shift", "Color split px", 0, 100, 12, 1)]),
     # Older effects (until their groups replace them)
     "Pixelate": (io.pixelate, [("block", "Block size", 2, 128, 8, 1)]),
     "Add Noise": (io.add_noise, [("amount", "Amount", 1, 128, 25, 1)]),
@@ -819,4 +1163,6 @@ EFFECT_GROUPS = {
                             "Ink Outline", "Comic / Cartoon", "Pop Art", "Pointillism"],
     "Light and Glow": ["Lens Flare", "Sun Rays / God Rays", "Glow / Bloom", "Neon Glow", "Spotlight", "Glare Effect",
                        "Light Leak"],
+    "Distortion": ["Ripple / Water Waves", "Twirl", "Swirl", "Pixel Stretch", "Fish-eye", "Bulge / Pinch", "Page Curl",
+                   "Mirror Warp", "Glitch / Datamosh"],
 }
