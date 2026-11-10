@@ -28,7 +28,8 @@ Requires Python 3.10+.
   color isolation and false color; Gaussian, median, bilateral, motion, lens, radial and
   box blur; sharpen, unsharp mask, high pass, Laplacian sharpening and clarity; Sobel,
   Scharr, Canny, Prewitt, Roberts, Laplacian of Gaussian and sketch edges; Gaussian,
-  salt-and-pepper and speckle noise, noise removal and film grain; …)
+  salt-and-pepper and speckle noise, noise removal and film grain; erosion, dilation,
+  opening, closing, edge thinning and skeletonization; …)
   and **effects** (pixelate,
   noise, vignette), sorted
   into groups, with sliders, reset and an optional live preview. They run in the

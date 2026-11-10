@@ -709,6 +709,184 @@ def film_grain(pim, amount=25, size=1.5, color="Monochrome", seed=None):
     return _noise_rgb(fn)(pim)
 
 
+# --------------------------------------------------------------------------- morphology
+MORPH_SHAPES = ["Circle", "Square", "Cross"]
+FOREGROUNDS = ["Bright", "Dark"]
+
+
+def _kernel(size, shape):
+    cv2 = _cv()
+    kind = {"Circle": cv2.MORPH_ELLIPSE, "Square": cv2.MORPH_RECT, "Cross": cv2.MORPH_CROSS}[shape]
+    d = 2 * int(size) + 1
+    return cv2.getStructuringElement(kind, (d, d))
+
+
+def _morph(op_name):
+    """Erosion / dilation / opening / closing on premultiplied RGBA.
+
+    Premultiplied, all four channels together: on a layer with transparency, erosion
+    shrinks a shape and dilation grows it (alpha takes part), and the premultiplied rule
+    (color ≤ alpha) still holds because min/max keep it per channel.
+    """
+    def op(pim, size=2, shape="Circle"):
+        def fn(a):
+            cv2 = _cv()
+            k = _kernel(size, shape)
+            if op_name == "erode":
+                return cv2.erode(a, k)
+            if op_name == "dilate":
+                return cv2.dilate(a, k)
+            kind = cv2.MORPH_OPEN if op_name == "open" else cv2.MORPH_CLOSE
+            return cv2.morphologyEx(a, kind, k)
+        return _premultiplied(fn)(pim)
+    op.__name__ = op.__qualname__ = f"morph_{op_name}"   # picklable by name
+    return op
+
+
+morph_erode = _morph("erode")
+morph_dilate = _morph("dilate")
+morph_open = _morph("open")
+morph_close = _morph("close")
+
+
+# Neighbour offsets P2..P9 (clockwise from north) in a flattened image of width w.
+def _ring_offsets(w):
+    return np.array([-w, -w + 1, 1, w + 1, w, w - 1, -1, -w - 1], np.intp)
+
+
+def _zs_tables():
+    """For each of the 256 neighbourhoods (bit i = neighbour P(i+2) is set): may the
+    center pixel be removed in Zhang–Suen sub-step 0 / 1?"""
+    t = np.zeros((2, 256), bool)
+    for code in range(256):
+        p = [(code >> i) & 1 for i in range(8)]           # P2..P9
+        b = sum(p)
+        a = sum(1 for i in range(8) if p[i] == 0 and p[(i + 1) % 8] == 1)
+        p2, p4, p6, p8 = p[0], p[2], p[4], p[6]
+        ok = 2 <= b <= 6 and a == 1
+        t[0, code] = ok and p2 * p4 * p6 == 0 and p4 * p6 * p8 == 0
+        t[1, code] = ok and p2 * p4 * p8 == 0 and p2 * p6 * p8 == 0
+    return t
+
+
+_ZS = _zs_tables()
+_BITS = (1 << np.arange(8)).astype(np.uint8)
+
+
+def _zhang_suen(mask):
+    """Zhang–Suen thinning: peel border pixels off in two alternating sub-steps until
+    nothing changes, never breaking a shape apart. Gives connected 1-pixel lines.
+
+    Speed: each pixel's 8 neighbours are packed into one byte and looked up in a
+    256-entry table (`_ZS`). While many pixels are being removed, a pass is a few
+    whole-image array operations. Once only a few go per pass (the long tail of a big
+    blob: ~radius passes), it switches to a list of pixels to check, so it never scans the
+    whole image hundreds of times. A pixel's fate only changes when a neighbour is
+    removed, so a pixel is checked in both sub-step kinds after its last change and then
+    dropped from the list ("age" 0 → 1 → gone); the list stays as small as the part of
+    the image that is still changing. Same result as the textbook version.
+    """
+    cv2 = _cv()
+    img = np.pad(mask.astype(np.uint8), 1)
+    h, w = img.shape
+    f = img.ravel()                                       # a view: writes go to img
+    off = _ring_offsets(w)
+    shifts = [(-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1)]   # P2..P9 as (dy, dx)
+    cand = age = None                                     # None = whole-image mode
+    idle, step = 0, 0
+    while idle < 2:                                       # two quiet sub-steps in a row: done
+        if cand is None:
+            code = np.zeros((h - 2, w - 2), np.uint8)
+            for bit, (dy, dx) in zip(_BITS, shifts):
+                code |= img[1 + dy:h - 1 + dy, 1 + dx:w - 1 + dx] * bit
+            rem_mask = np.zeros_like(img, bool)
+            rem_mask[1:-1, 1:-1] = (img[1:-1, 1:-1] == 1) & _ZS[step][code]
+            rem = np.flatnonzero(rem_mask)
+            if rem.size < f.size // 400:                  # few left: switch to the list
+                f[rem] = 0                                # apply this pass first, then list the border
+                border = img.astype(bool) & ~cv2.erode(img, np.ones((3, 3), np.uint8)).astype(bool)
+                cand = np.flatnonzero(border)
+                age = np.zeros(cand.size, np.uint8)
+                rem = np.empty(0, np.intp)                # already applied
+                if rem_mask.any():
+                    idle = 0
+                    step = 1 - step
+                    continue
+        else:
+            code = (f[cand[:, None] + off] * _BITS).sum(axis=1).astype(np.uint8)
+            hit = _ZS[step][code]
+            rem = cand[hit]
+            # Survivors: keep the ones checked only once since their last change.
+            keep = ~hit & (age == 0)
+            cand, age = cand[keep], age[keep] + 1
+        if rem.size:
+            f[rem] = 0
+            if cand is not None:
+                # Neighbours of removed pixels changed: check them again (age 0).
+                near = (rem[:, None] + off).ravel()
+                near = near[f[near] == 1]
+                idx = np.concatenate([cand, near])
+                ages = np.concatenate([age, np.zeros(near.size, np.uint8)])
+                order = np.lexsort((ages, idx))           # by index, lowest age first
+                idx, ages = idx[order], ages[order]
+                first = np.r_[True, idx[1:] != idx[:-1]] if idx.size else np.zeros(0, bool)
+                cand, age = idx[first], ages[first]
+            idle = 0
+        else:
+            idle += 1
+        step = 1 - step
+    return img[1:-1, 1:-1].astype(bool)
+
+
+def _binary(fn):
+    """Threshold brightness into a shape mask (`foreground` Bright or Dark), run
+    fn(mask: bool H×W) -> bool H×W, and draw the result in `look`; alpha kept."""
+    def op(pim, threshold=128, foreground="Bright", look="White on black"):
+        rgb, a = _split_alpha(pim)
+        lum = _luma(np.asarray(rgb).astype(np.float32) / 255) * 255
+        mask = lum >= threshold if foreground == "Bright" else lum < threshold
+        g = np.where(fn(mask), 255, 0).astype(np.uint8)
+        if look == "Black on white":
+            g = 255 - g
+        im = Image.fromarray(np.repeat(g[..., None], 3, axis=-1), "RGB")
+        im.putalpha(a)
+        return im
+    return op
+
+
+skeletonize = _binary(_zhang_suen)
+skeletonize.__name__ = skeletonize.__qualname__ = "skeletonize"
+skeletonize.__doc__ = """Skeletonization: threshold the image into shapes (Bright or Dark ones) and thin them
+to connected 1-pixel center lines (Zhang–Suen). A disk becomes a dot, a bar its center line."""
+
+
+def edge_thinning(pim, threshold=20, strength=100, look="White on black"):
+    """Thin the image's edges to 1 pixel: compute edge strength (Sobel) and keep it only
+    where it is the strongest across the edge (non-maximum suppression, the thinning
+    step inside Canny). Unlike Canny it keeps the strength (gray lines) and has no
+    linking step. Edges weaker than `threshold` (0..255) are dropped."""
+    def fn(lum):
+        cv2 = _cv()
+        gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE) / 4
+        gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE) / 4
+        mag = np.sqrt(gx * gx + gy * gy)
+        # Gradient direction rounded to 0°, 45°, 90°, 135°: compare with the two
+        # neighbours across the edge.
+        ang = (np.degrees(np.arctan2(gy, gx)) + 180) % 180
+        sector = ((ang + 22.5) // 45).astype(np.uint8) % 4
+        p = np.pad(mag, 1, mode="edge")
+        hh, ww = mag.shape
+        nb = lambda dy, dx: p[1 + dy:1 + dy + hh, 1 + dx:1 + dx + ww]
+        pairs = [((0, -1), (0, 1)), ((-1, -1), (1, 1)), ((-1, 0), (1, 0)), ((-1, 1), (1, -1))]
+        keep = np.zeros(mag.shape, bool)
+        for k, (n1, n2) in enumerate(pairs):
+            a1, a2 = nb(*n1), nb(*n2)
+            keep |= (sector == k) & (mag >= a1) & (mag > a2)   # > on one side: plateaus give one pixel
+        thin = np.where(keep & (mag * 255 >= threshold), mag, 0)
+        return _look(thin, strength, look)
+    return _gray_spatial(fn)(pim)
+
+
 # --------------------------------------------------------------------------- color and tone
 def _rgb01(hex_color: str) -> np.ndarray:
     """"#rrggbb" -> float32 [r, g, b] in 0..1."""
@@ -908,6 +1086,10 @@ def flood_fill(img: QImage, x: int, y: int, color, tolerance: int) -> QImage:
 _EDGE_SPECS = [("direction", "Edges", "choice", EDGE_DIRECTIONS, "All"), ("strength", "Strength %", 10, 500, 100, 5),
                ("look", "Look", "choice", EDGE_LOOKS, "White on black")]
 
+_MORPH_SPECS = [("size", "Size", 1, 50, 2, 1), ("shape", "Shape", "choice", MORPH_SHAPES, "Circle")]
+_BINARY_SPECS = [("threshold", "Threshold", 0, 255, 128, 1), ("foreground", "Shape is", "choice", FOREGROUNDS, "Bright"),
+                 ("look", "Look", "choice", EDGE_LOOKS, "White on black")]
+
 # Registry used by menus and panels: name -> (callable, parameter spec)
 # parameter spec: list of (key, label, min, max, default, step) — float when step < 1.
 FILTERS = {
@@ -970,6 +1152,14 @@ FILTERS = {
                                     ("color_strength", "Color strength", 0, 30, 10, 1)]),
     "Grain Simulation": (film_grain, [("amount", "Amount", 1, 100, 25, 1), ("size", "Grain size", 1.0, 5.0, 1.5, 0.1),
                                       ("color", "Grain", "choice", NOISE_COLORS, "Monochrome")]),
+    # Morphological Filters
+    "Erosion": (morph_erode, _MORPH_SPECS),
+    "Dilation": (morph_dilate, _MORPH_SPECS),
+    "Opening": (morph_open, _MORPH_SPECS),
+    "Closing": (morph_close, _MORPH_SPECS),
+    "Edge Thinning": (edge_thinning, [("threshold", "Threshold", 0, 255, 20, 1), ("strength", "Strength %", 10, 500, 100, 5),
+                                      ("look", "Look", "choice", EDGE_LOOKS, "White on black")]),
+    "Skeletonization": (skeletonize, _BINARY_SPECS),
     "Smooth": (smooth, []),
     "Median Blur": (median_blur, [("size", "Size", 3, 31, 5, 2)]),
     "Bilateral Blur": (bilateral_blur, [("radius", "Radius", 1, 15, 5, 1), ("edges", "Edge keeping", 1, 150, 50, 1)]),
@@ -1021,6 +1211,7 @@ FILTER_GROUPS = {
     "Sharpening": ["Sharpen", "Unsharp Mask", "High Pass", "Laplacian Sharpening", "Clarity Boost"],
     "Edge Detections": ["Sobel", "Scharr", "Canny", "Prewitt", "Roberts", "Laplacian of Gaussian", "Sketch Edges"],
     "Noise Filters": ["Gaussian Noise", "Salt-and-Pepper Noise", "Speckle Noise", "Remove Noise", "Grain Simulation"],
+    "Morphological Filters": ["Erosion", "Dilation", "Opening", "Closing", "Edge Thinning", "Skeletonization"],
 }
 
 EFFECTS = {

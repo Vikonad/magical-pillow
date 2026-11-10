@@ -459,6 +459,27 @@ Notes on the Noise Filters:
 - Remove Noise = `cv2.fastNlMeansDenoisingColored` (non-local means, 7×7 patches, 21×21
   search). The slowest filter so far: ~2.6 s on 4000×3000, in the background.
 
+Notes on the Morphological Filters:
+
+- Erosion, Dilation, Opening, Closing = `cv2.erode` / `dilate` / `morphologyEx` with a
+  Circle, Square or Cross element of radius Size, on **premultiplied RGBA** (all four
+  channels): on a layer with transparency, erosion shrinks a shape and dilation grows it.
+  Min/max per channel keep the premultiplied rule (color ≤ alpha).
+- Skeletonization: brightness is thresholded into shapes ("Shape is" Bright or Dark),
+  then thinned to connected 1-px center lines by Zhang–Suen (`_zhang_suen`). A distance-
+  transform "medial axis" was tried first and dropped: on discrete circles it gives
+  hundreds of spurious branches (765 px for a disk; Zhang–Suen gives 1).
+- `_zhang_suen` is the textbook algorithm made fast. Each pixel's 8 neighbours are packed
+  into a byte and looked up in a 256-entry table (`_ZS`). Whole-image passes while many
+  pixels go; then a list of pixels to check, where a pixel is checked in both sub-step
+  kinds after its last neighbour change and then dropped. Tested equal to a plain
+  implementation on noise, blobs of several sizes and a mix. 4000×3000 noise: 1.1 s (the
+  first, list-only version took 12.5 s and stalled the UI; a plain one takes minutes on
+  big blobs).
+- Edge Thinning is *not* the same thing on a mask: it thins the image's edges, keeping the
+  Sobel edge strength only where it is the largest across the edge (non-maximum
+  suppression, Canny's thinning step), with a Threshold. Output is gray, 1 px wide lines.
+
 Notes on the Color and Tone filters:
 
 - Sepia Tone, Multitone and False Color Mapping all turn each pixel's brightness into an
