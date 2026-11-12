@@ -19,8 +19,10 @@ import time
 import zlib
 from dataclasses import dataclass, field, replace
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QUndoCommand, QUndoStack
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QTransform, QUndoCommand, QUndoStack
+
+import numpy as np
 
 from .imageops import WORK_FORMAT
 from .strokes import STROKE_NAMES, StrokeStyle, draw_shape, shape_bounds, stroke_shape
@@ -28,6 +30,7 @@ from .strokes import STROKE_NAMES, StrokeStyle, draw_shape, shape_bounds, stroke
 CHECKPOINT_COST = 0.25                     # max seconds of replay before a new checkpoint is taken
 CHECKPOINT_EVERY = 64                      # ... or after this many steps
 CHECKPOINT_BUDGET = 256 * 1024 * 1024      # bytes of pixel data checkpoints may hold
+MAX_LAYER_PIXELS = 64_000_000              # Resize Image cuts a bigger layer to the canvas (see scale)
 
 
 def new_image(w: int, h: int, color: QColor | None = None) -> QImage:
@@ -38,14 +41,61 @@ def new_image(w: int, h: int, color: QColor | None = None) -> QImage:
 
 @dataclass
 class Layer:
+    """A layer of pixels. It has its own size and sits at (x, y) on the canvas.
+
+    A layer always covers at least the whole canvas (see `cover`), so every tool can work
+    anywhere on the canvas. It can be bigger: pixels outside the canvas are kept but not
+    shown (after shrinking the canvas, moving the layer, or pasting a big picture).
+    """
     name: str
     image: QImage
     visible: bool = True
     opacity: float = 1.0
+    x: int = 0
+    y: int = 0
+
+    @property
+    def rect(self) -> QRect:
+        """Where the layer is, in canvas coordinates."""
+        return QRect(self.x, self.y, self.image.width(), self.image.height())
 
     def clone(self) -> "Layer":
         # QImage is implicitly shared (copy-on-write), so this is cheap.
         return replace(self, image=QImage(self.image))
+
+
+def cover(layer: Layer, rect: QRect):
+    """Grow `layer` (with transparent pixels) so it covers `rect` (canvas coordinates)."""
+    if layer.rect.contains(rect):
+        return
+    big = layer.rect.united(rect)
+    img = new_image(big.width(), big.height())
+    p = QPainter(img)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    p.drawImage(layer.x - big.x(), layer.y - big.y(), layer.image)
+    p.end()
+    layer.image, layer.x, layer.y = img, big.x(), big.y()
+
+
+def trim(layer: Layer, keep: QRect):
+    """Cut away fully transparent pixels of `layer` outside `keep`, so a layer that was
+    moved around doesn't keep growing."""
+    if keep.contains(layer.rect):
+        return
+    img = layer.image
+    a = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), img.bytesPerLine() // 4, 4)
+    alpha = a[:, :img.width(), 3]      # ARGB32 in memory is B, G, R, A (little-endian)
+    rows = np.flatnonzero(alpha.any(axis=1))
+    content = QRect()
+    if rows.size:
+        cols = np.flatnonzero(alpha.any(axis=0))
+        content = QRect(int(cols[0]), int(rows[0]), int(cols[-1] - cols[0] + 1), int(rows[-1] - rows[0] + 1))
+        content.translate(layer.x, layer.y)
+    want = keep.united(content) if not content.isEmpty() else QRect(keep)
+    want = want.intersected(layer.rect)
+    if want != layer.rect and not want.isEmpty():
+        layer.image = img.copy(want.translated(-layer.x, -layer.y))
+        layer.x, layer.y = want.x(), want.y()
 
 
 @dataclass
@@ -55,6 +105,7 @@ class DocState:
     layers: list[Layer]
     active: int
     selection: QRect | None
+    canvas_color: QColor | None = None
     # Layers whose image was compressed to save memory: index -> packed pixels (see _pack)
     packed: dict[int, tuple] = field(default_factory=dict)
 
@@ -98,11 +149,15 @@ class Document(QObject):
     height = _lazy("height")
     active = _lazy("active")
     selection = _lazy("selection")
+    canvas_color = _lazy("canvas_color")
 
-    def __init__(self, name: str, width: int, height: int, background: QColor | None = QColor("white"),
+    def __init__(self, name: str, width: int, height: int, canvas_color: QColor | None = None,
                  layers: list[Layer] | None = None, active: int = 0):
-        """`name` is the branch name (see project.py). Pass `layers` to start from existing
-        layers instead of one filled with `background`."""
+        """`name` is the branch name (see project.py).
+
+        The *canvas* is not a layer: it is the document's size (`width` × `height`) and a
+        fill color (`canvas_color`, None = transparent) shown under all layers. Pass
+        `layers` to start from existing layers instead of one empty "layer 1"."""
         super().__init__()
         # Undo/redo is lazy: undoing only records the target step in `_pending`; the state is
         # rebuilt the first time something reads the document. Jumping back 20 steps in the
@@ -114,7 +169,10 @@ class Document(QObject):
         self.name = name
         self._width = width
         self._height = height
-        self._layers: list[Layer] = layers or [Layer("canvas", new_image(width, height, background))]
+        self._canvas_color = QColor(canvas_color) if canvas_color is not None else None
+        self._layers: list[Layer] = layers or [Layer("layer 1", new_image(width, height))]
+        for layer in self._layers:
+            cover(layer, QRect(0, 0, width, height))
         self._active = max(0, min(active, len(self._layers) - 1))
         self._selection: QRect | None = None
         self._shown = ((width, height), None)   # size/selection the views last heard about
@@ -183,32 +241,56 @@ class Document(QObject):
             return self.preview[1]
         return self.layers[i].image
 
-    def composite(self, background: QColor | None = None, rect: QRect | None = None) -> QImage:
+    def layer_region(self, index: int, rect: QRect) -> QImage:
+        """A copy of the pixels of layer `index` under `rect` (canvas coordinates)."""
+        layer = self.layers[index]
+        return layer.image.copy(rect.translated(-layer.x, -layer.y))
+
+    def layer_key(self, index: int) -> tuple:
+        """Changes whenever the pixels or the position of layer `index` change. Background
+        work compares it before and after, to know if its result is still valid."""
+        layer = self.layers[index]
+        return layer.image.cacheKey(), layer.x, layer.y
+
+    def paint(self, p: QPainter, canvas: bool = True):
+        """Draw the canvas color (if `canvas`) and the visible layers with `p`, in canvas
+        coordinates. Nothing is clipped: the caller clips to the canvas if needed."""
+        if canvas and self.canvas_color is not None:
+            p.fillRect(self.rect, self.canvas_color)
+        for layer in self.layers:
+            if layer.visible and layer.opacity > 0:
+                p.setOpacity(layer.opacity)
+                p.drawImage(layer.x, layer.y, layer.image)
+        p.setOpacity(1.0)
+
+    def composite(self, background: QColor | None = None, rect: QRect | None = None,
+                  canvas: bool = True) -> QImage:
+        """The visible image: the canvas color and the layers, cut to the canvas (or `rect`).
+        `background` is painted under everything (e.g. white for JPEG)."""
         rect = rect or self.rect
         out = new_image(rect.width(), rect.height(), background)
         p = QPainter(out)
         p.translate(-rect.topLeft())
-        for layer in self.layers:
-            if layer.visible and layer.opacity > 0:
-                p.setOpacity(layer.opacity)
-                p.drawImage(0, 0, layer.image)
+        self.paint(p, canvas)
         p.end()
         return out
 
     def fork(self, name: str) -> "Document":
         """A new, independent document that starts as a copy of this one, with an empty
         history. Cheap: the layers share pixels until one side changes them."""
-        return Document(name, self.width, self.height, layers=[l.clone() for l in self.layers],
-                        active=self.active)
+        return Document(name, self.width, self.height, self.canvas_color,
+                        layers=[l.clone() for l in self.layers], active=self.active)
 
     # ------------------------------------------------------------------ state snapshots
     def snapshot(self) -> DocState:
         return DocState(self.width, self.height, [l.clone() for l in self.layers],
-                        self.active, QRect(self.selection) if self.selection else None)
+                        self.active, QRect(self.selection) if self.selection else None,
+                        QColor(self.canvas_color) if self.canvas_color is not None else None)
 
     def restore(self, st: DocState):
         """Set the document to `st` (no signals; callers notify)."""
         self._width, self._height = st.width, st.height
+        self._canvas_color = QColor(st.canvas_color) if st.canvas_color is not None else None
         self._layers = [l.clone() for l in st.layers]
         for i, packed in st.packed.items():
             self._layers[i].image = _unpack(packed)
@@ -360,20 +442,21 @@ class Document(QObject):
             return
         self._push(PixelsAction(self, index, rect, fn, text, inverse))
 
-    def apply_result(self, fn, text: str, index: int, rect: QRect, base: QImage, result: QImage,
+    def apply_result(self, fn, text: str, index: int, rect: QRect, key: tuple, result: QImage,
                      seconds: float) -> bool:
         """Record `fn` as an undo step, using `result` that was computed in the background.
 
-        `result` is `fn(base.copy(rect))`, where `base` is the layer image at the moment the
-        work started. It is only used if layer `index` still holds exactly those pixels
-        (same `cacheKey`: QImage changes the key whenever pixels change); otherwise this
-        returns False and the caller must run the work again on the current pixels.
+        `result` is `fn(layer_region(index, rect))` as it was when the work started, and
+        `key` is `layer_key(index)` from that moment. The result is only used if the layer
+        still has exactly those pixels at the same place (QImage changes its `cacheKey`
+        whenever pixels change); otherwise this returns False and the caller must run the
+        work again on the current pixels.
         `fn` is kept for replay, so it must give the same result as the background run.
         `seconds` is how long the work took (used to place checkpoints).
         """
         if self.disposed:
             return False
-        if index >= len(self.layers) or self.layers[index].image.cacheKey() != base.cacheKey():
+        if index >= len(self.layers) or self.layer_key(index) != key:
             return False
         rect = QRect(rect).intersected(self.rect)
         if rect.isEmpty():
@@ -384,13 +467,19 @@ class Document(QObject):
         return True
 
     # ------------------------------------------------------------------ layer operations
-    def add_layer(self, name: str | None = None, image: QImage | None = None, at: int | None = None):
+    def add_layer(self, name: str | None = None, image: QImage | None = None, at: int | None = None,
+                  pos: QPoint | None = None):
+        """Add a layer above the active one: empty, or `image` placed at `pos` on the canvas
+        (default: top left). An image bigger than the canvas is kept whole."""
         name = name or self._unique_layer_name()
         at = self.active + 1 if at is None else at
         prev, w, h = self.active, self.width, self.height
+        x, y = (pos.x(), pos.y()) if pos is not None else (0, 0)
 
         def do(d):
-            d.layers.insert(at, Layer(name, image if image is not None else new_image(w, h)))
+            layer = Layer(name, image if image is not None else new_image(w, h), x=x, y=y)
+            cover(layer, d.rect)
+            d.layers.insert(at, layer)
             d.active = at
 
         def undo(d):
@@ -420,7 +509,7 @@ class Document(QObject):
 
         def do(d):
             src = d.layers[idx]
-            d.layers.insert(idx + 1, Layer(f"{src.name} copy", QImage(src.image), src.visible, src.opacity))
+            d.layers.insert(idx + 1, replace(src.clone(), name=f"{src.name} copy"))
             d.active = idx + 1
 
         def undo(d):
@@ -429,6 +518,7 @@ class Document(QObject):
         self._push(FnAction(self, "Duplicate layer", do, undo))
 
     def move_layer(self, delta: int):
+        """Move the active layer up or down in the layer list."""
         old = self.active
         new = old + delta
         if not 0 <= new < len(self.layers):
@@ -443,6 +533,23 @@ class Document(QObject):
             d.active = old
         self._push(FnAction(self, "Move layer", do, undo))
 
+    def offset_layer(self, index: int, dx: int, dy: int):
+        """Move layer `index` by (dx, dy) pixels on the canvas (the Move tool).
+
+        Pixels that end up outside the canvas are kept. Afterwards the layer is trimmed to
+        the canvas plus its non-transparent pixels, then grown to cover the canvas again.
+        """
+        if not dx and not dy:
+            return
+
+        def do(d):
+            layer = d.layers[index]
+            layer.x += dx
+            layer.y += dy
+            trim(layer, d.rect)
+            cover(layer, d.rect)
+        self._push(FnAction(self, "Move", do))   # undone by replaying (trim/cover change pixels)
+
     def merge_down(self):
         idx = self.active
         if idx == 0:
@@ -451,21 +558,24 @@ class Document(QObject):
         def do(d):
             top = d.layers.pop(idx)
             below = d.layers[idx - 1]
-            img = QImage(below.image)
+            big = below.rect.united(top.rect)
+            img = new_image(big.width(), big.height())
             p = QPainter(img)
+            p.drawImage(below.x - big.x(), below.y - big.y(), below.image)
             p.setOpacity(top.opacity if top.visible else 0)
-            p.drawImage(0, 0, top.image)
+            p.drawImage(top.x - big.x(), top.y - big.y(), top.image)
             p.end()
-            below.image = img
+            below.image, below.x, below.y = img, big.x(), big.y()
             d.active = idx - 1
         self._push(FnAction(self, "Merge down", do))
 
     def flatten(self):
+        """Merge all layers into one, cut to the canvas. The canvas color stays the canvas's."""
         if len(self.layers) == 1:
             return
 
         def do(d):
-            d.layers = [Layer("canvas", d.composite())]
+            d.layers = [Layer("background", d.composite(canvas=False))]
             d.active = 0
         self._push(FnAction(self, "Flatten image", do))
 
@@ -475,43 +585,152 @@ class Document(QObject):
         if changes:
             self._push(LayerPropsAction(self, index, changes))
 
-    # ------------------------------------------------------------------ whole-image transforms
-    def transform_all(self, fn, text: str, new_size: tuple[int, int] | None = None, inverse=None):
-        """Apply fn(QImage)->QImage to every layer. `inverse`, if given, exactly undoes `fn`."""
-        old_size, old_sel = (self.width, self.height), self.selection
+    # ------------------------------------------------------------------ the canvas
+    def set_canvas_color(self, color: QColor | None):
+        """Change the canvas fill color (None = transparent)."""
+        old = QColor(self.canvas_color) if self.canvas_color is not None else None
+        new = QColor(color) if color is not None else None
+        if old == new:
+            return
+
+        def setter(value):
+            def fn(d):
+                d.canvas_color = QColor(value) if value is not None else None
+            return fn
+        self._push(FnAction(self, "Canvas color", setter(new), setter(old)))
+
+    def _transform_all(self, fn, text: str, new_size, inverse=None, inverse_size=None):
+        """Change every layer with fn(layer, canvas_w, canvas_h) (in place: image and
+        position) and set the canvas to `new_size(w, h)`. Afterwards every layer is grown to
+        cover the new canvas. `inverse` (with `inverse_size`) exactly undoes it."""
+        old_sel = self.selection
 
         def do(d):
+            w, h = d.width, d.height
             for layer in d.layers:
-                layer.image = fn(layer.image).convertToFormat(WORK_FORMAT)
-            d.width, d.height = new_size or (d.layers[0].image.width(), d.layers[0].image.height())
+                fn(layer, w, h)
+                layer.image = layer.image.convertToFormat(WORK_FORMAT)
+            d.width, d.height = new_size(w, h)
+            for layer in d.layers:
+                cover(layer, d.rect)
             d.selection = None
 
         undo = None
         if inverse is not None:
             def undo(d):
+                w, h = d.width, d.height
                 for layer in d.layers:
-                    layer.image = inverse(layer.image).convertToFormat(WORK_FORMAT)
-                d.width, d.height = old_size
+                    inverse(layer, w, h)
+                    layer.image = layer.image.convertToFormat(WORK_FORMAT)
+                d.width, d.height = inverse_size(w, h)
                 d.selection = QRect(old_sel) if old_sel else None
         self._push(FnAction(self, text, do, undo))
 
+    def rotate(self, deg: int):
+        """Rotate the whole image by 90, -90 or 180 degrees (clockwise is positive)."""
+        name = {90: "Rotate 90° CW", -90: "Rotate 90° CCW", 180: "Rotate 180°"}[deg]
+        self._transform_all(_rotater(deg), name, _rotated_size(deg),
+                            _rotater(-deg if deg != 180 else 180), _rotated_size(deg))
+
+    def flip(self, horizontal: bool):
+        """Mirror the whole image (all layers, around the middle of the canvas)."""
+        def fn(layer, w, h):
+            layer.image = layer.image.flipped(Qt.Orientation.Horizontal if horizontal else Qt.Orientation.Vertical)
+            if horizontal:
+                layer.x = w - layer.x - layer.image.width()
+            else:
+                layer.y = h - layer.y - layer.image.height()
+        same = lambda w, h: (w, h)
+        # Flipping twice gives back the original, so it is its own undo.
+        self._transform_all(fn, "Flip horizontally" if horizontal else "Flip vertically", same, fn, same)
+
+    def scale(self, w: int, h: int) -> list[str]:
+        """Resize the image: scale the canvas and every layer (and its position) to fit.
+
+        Hidden pixels outside the canvas are scaled too, unless that would make the layer
+        bigger than MAX_LAYER_PIXELS: then the layer is first cut to the canvas. (Crop a big
+        photo to a small part and enlarge it, and the hidden rest of the photo would
+        otherwise take gigabytes.) Returns the names of the layers that were cut.
+        """
+        def fn(layer, cw, ch):
+            canvas = QRect(0, 0, cw, ch)
+            # Drop transparent margins outside the canvas first, so empty padding left by
+            # earlier canvas changes isn't scaled up along with the picture.
+            trim(layer, canvas)
+            if _area(_scaled_rect(layer.rect, w / cw, h / ch)) > MAX_LAYER_PIXELS:
+                layer.image = layer.image.copy(canvas.translated(-layer.x, -layer.y))
+                layer.x, layer.y = 0, 0
+            r = _scaled_rect(layer.rect, w / cw, h / ch)
+            layer.image = layer.image.scaled(r.width(), r.height(), Qt.AspectRatioMode.IgnoreAspectRatio,
+                                             Qt.TransformationMode.SmoothTransformation)
+            layer.x, layer.y = r.x(), r.y()
+
+        # Same test as fn, on the current layers, only to tell the user (trim can only
+        # make a layer smaller, so this may name a layer that won't be cut; rare).
+        sx, sy = w / self.width, h / self.height
+        cut = [l.name for l in self.layers
+               if not self.rect.contains(l.rect)
+               and _area(_scaled_rect(l.rect, sx, sy)) > MAX_LAYER_PIXELS]
+        self._transform_all(fn, "Resize image", lambda cw, ch: (w, h))
+        return cut
+
+    def _reframe(self, w: int, h: int, dx: int, dy: int, text: str):
+        """Make the canvas w × h and move every layer by (dx, dy). Layer pixels are not
+        cut: what falls outside the canvas is kept, so making it bigger again brings it back."""
+        def shift(ddx, ddy):
+            def fn(layer, cw, ch):
+                layer.x += ddx
+                layer.y += ddy
+            return fn
+        old_w, old_h = self.width, self.height
+        # Shrinking only moves layers, so undo can move them back. Growing may add
+        # transparent pixels to the layers (cover), which only replaying undoes exactly.
+        exact = w <= old_w and h <= old_h
+        self._transform_all(shift(dx, dy), text, lambda cw, ch: (w, h),
+                            shift(-dx, -dy) if exact else None, lambda cw, ch: (old_w, old_h))
+
     def resize_canvas(self, w: int, h: int, anchor_x: float = 0.5, anchor_y: float = 0.5):
+        """Change the canvas size; the anchor says where the old image stays
+        (0, 0 = top left, 0.5, 0.5 = center)."""
         dx = round((w - self.width) * anchor_x)
         dy = round((h - self.height) * anchor_y)
-
-        def fn(img):
-            out = new_image(w, h)
-            p = QPainter(out)
-            p.drawImage(dx, dy, img)
-            p.end()
-            return out
-        self.transform_all(fn, "Canvas size", (w, h))
+        self._reframe(w, h, dx, dy, "Canvas size")
 
     def crop(self, rect: QRect):
+        """Make the canvas the area `rect`. Pixels outside it are kept, just not shown."""
         rect = QRect(rect).intersected(self.rect)
         if rect.isEmpty():
             return
-        self.transform_all(lambda img: img.copy(rect), "Crop", (rect.width(), rect.height()))
+        self._reframe(rect.width(), rect.height(), -rect.x(), -rect.y(), "Crop")
+
+
+def _scaled_rect(r: QRect, sx: float, sy: float) -> QRect:
+    """`r` scaled by (sx, sy), with edges rounded so neighbouring layers still line up."""
+    x0, y0 = round(r.x() * sx), round(r.y() * sy)
+    x1, y1 = round((r.x() + r.width()) * sx), round((r.y() + r.height()) * sy)
+    return QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+
+def _area(r: QRect) -> int:
+    return r.width() * r.height()
+
+
+def _rotated_size(deg: int):
+    return (lambda w, h: (w, h)) if deg == 180 else (lambda w, h: (h, w))
+
+
+def _rotater(deg: int):
+    """fn(layer, canvas_w, canvas_h) that rotates a layer with the canvas by `deg`."""
+    def fn(layer, w, h):
+        x, y, lw, lh = layer.x, layer.y, layer.image.width(), layer.image.height()
+        layer.image = layer.image.transformed(QTransform().rotate(deg))
+        if deg == 90:       # clockwise: canvas pixel (px, py) goes to (h - 1 - py, px)
+            layer.x, layer.y = h - y - lh, x
+        elif deg == -90:    # counter-clockwise: (px, py) goes to (py, w - 1 - px)
+            layer.x, layer.y = y, w - x - lw
+        else:               # 180°: (px, py) goes to (w - 1 - px, h - 1 - py)
+            layer.x, layer.y = w - x - lw, h - y - lh
+    return fn
 
 
 # ---------------------------------------------------------------------- undo actions
@@ -589,13 +808,15 @@ class PixelsAction(Action):
         self._result = result   # computed in the background (Document.apply_result); used once
 
     def _run(self, fn, processed: QImage | None = None):
+        # self.rect is in canvas coordinates; the layer covers the canvas (see `cover`).
         layer = self.doc.layers[self.index]
+        local = self.rect.translated(-layer.x, -layer.y)
         if processed is None:
-            processed = fn(layer.image.copy(self.rect))
+            processed = fn(layer.image.copy(local))
         img = QImage(layer.image)
         p = QPainter(img)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.drawImage(self.rect.topLeft(), processed)
+        p.drawImage(local.topLeft(), processed)
         p.end()
         layer.image = img
 
@@ -643,6 +864,7 @@ class StrokeAction(Action):
         layer = self.doc.layers[self.index]
         img = QImage(layer.image)
         p = QPainter(img)
+        p.translate(-layer.x, -layer.y)   # the stroke's points are in canvas coordinates
         p.setClipRect(self.rect)
         kind, geom = stroke_shape(self.tool, self.points, self.constrain)
         draw_shape(p, kind, geom, self.style, self.tool == "eraser")

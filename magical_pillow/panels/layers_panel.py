@@ -12,7 +12,7 @@ from .tool_panels import _title
 THUMB = QSize(56, 40)
 EYE_W = 30          # width of the eye column on the left of each row
 EYE_ICON = 18       # eye icon size
-VISIBLE_ROLE = Qt.ItemDataRole.UserRole + 1
+VISIBLE_ROLE = Qt.ItemDataRole.UserRole + 1   # True/False for layers, None for the canvas row
 
 
 def _thumbnail(img: QImage) -> QIcon:
@@ -31,6 +31,22 @@ def _thumbnail(img: QImage) -> QIcon:
     p.drawImage(x, y, scaled)
     p.end()
     return QIcon(pm)
+
+
+def _canvas_thumbnail(doc) -> QIcon:
+    """The canvas row's picture: the canvas's shape, filled with its color."""
+    scale = min(THUMB.width() / doc.width, THUMB.height() / doc.height)
+    img = QImage(max(1, round(doc.width * scale)), max(1, round(doc.height * scale)),
+                 QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(doc.canvas_color if doc.canvas_color is not None else QColor(0, 0, 0, 0))
+    return _thumbnail(img)
+
+
+def _layer_thumbnail(doc, index: int) -> QIcon:
+    """A layer's picture, showing only the part on the canvas."""
+    layer = doc.layers[index]
+    img = layer.image if layer.rect == doc.rect else doc.layer_region(index, doc.rect)
+    return _thumbnail(img)
 
 
 def _drawn_eye(visible: bool) -> QIcon:
@@ -91,7 +107,8 @@ class LayerDelegate(QStyledItemDelegate):
         widget = option.widget
         style = widget.style() if widget else QApplication.style()
         rect = option.rect
-        visible = bool(index.data(VISIBLE_ROLE))
+        is_canvas = index.data(VISIBLE_ROLE) is None
+        visible = is_canvas or bool(index.data(VISIBLE_ROLE))
 
         # Row background (selection/hover) only: no icon, no text.
         bg = type(option)(option)
@@ -105,7 +122,8 @@ class LayerDelegate(QStyledItemDelegate):
         eye = _eye_rect(rect)
         icon_rect = QRect(0, 0, EYE_ICON, EYE_ICON)
         icon_rect.moveCenter(eye.center())
-        (self.eye_on if visible else self.eye_off).paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
+        if not is_canvas:   # the canvas is always shown: no eye
+            (self.eye_on if visible else self.eye_off).paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
 
         painter.save()
         if not visible:
@@ -115,6 +133,8 @@ class LayerDelegate(QStyledItemDelegate):
             thumb.paint(painter, self._thumb_rect(rect))
         role = QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
         painter.setPen(option.palette.color(role))
+        if is_canvas:
+            painter.setPen(option.palette.color(QPalette.ColorRole.PlaceholderText))
         painter.setFont(option.font)
         text_rect = self._text_rect(rect)
         text = option.fontMetrics.elidedText(index.data(Qt.ItemDataRole.DisplayRole) or "",
@@ -144,11 +164,14 @@ class LayersPanel(QWidget):
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
                                   QAbstractItemView.EditTrigger.EditKeyPressed)
-        self.list.setToolTip("Eye: show/hide layer · Double-click: rename")
+        self.list.setToolTip("Eye: show/hide layer · Double-click: rename\n"
+                             "The canvas row at the bottom is the image's size and fill color: "
+                             "double-click it to change them")
         self.list.setItemDelegate(LayerDelegate(self.list))
         self.list.viewport().installEventFilter(self)  # catches clicks on the eye
         self.list.currentRowChanged.connect(self._row_changed)
         self.list.itemChanged.connect(self._item_changed)
+        self.list.itemDoubleClicked.connect(self._item_double_clicked)
         lay.addWidget(self.list, 1)
 
         op_row = QHBoxLayout()
@@ -216,11 +239,21 @@ class LayersPanel(QWidget):
             n = len(doc.layers)
             for row in range(n):
                 layer = doc.layers[n - 1 - row]
-                item = QListWidgetItem(_thumbnail(layer.image), layer.name)
+                item = QListWidgetItem(_layer_thumbnail(doc, n - 1 - row), layer.name)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
                 item.setData(VISIBLE_ROLE, layer.visible)
                 item.setSizeHint(QSize(0, THUMB.height() + 12))
                 self.list.addItem(item)
+            # The canvas: always the bottom row. It can't be selected, renamed, hidden,
+            # moved or deleted; double-click opens Canvas Properties.
+            color = doc.canvas_color
+            fill = "transparent" if color is None else color.name()
+            item = QListWidgetItem(_canvas_thumbnail(doc), f"canvas · {doc.width} × {doc.height}")
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setData(VISIBLE_ROLE, None)
+            item.setToolTip(f"Canvas: {doc.width} × {doc.height} px, {fill}. Double-click to change.")
+            item.setSizeHint(QSize(0, THUMB.height() + 12))
+            self.list.addItem(item)
             self.list.setCurrentRow(n - 1 - doc.active)
         with QSignalBlocker(self.opacity):
             self.opacity.setValue(round(doc.active_layer.opacity * 100))
@@ -229,9 +262,21 @@ class LayersPanel(QWidget):
     def _index_for_row(self, row: int) -> int:
         return len(self.doc.layers) - 1 - row
 
+    def _is_canvas_row(self, row: int) -> bool:
+        return self.doc is not None and row == len(self.doc.layers)
+
     def _row_changed(self, row):
-        if self.doc is not None and row >= 0:
-            self.doc.set_active(self._index_for_row(row))
+        if self.doc is None or row < 0:
+            return
+        if self._is_canvas_row(row):   # not a layer: keep the active layer selected
+            with QSignalBlocker(self.list):
+                self.list.setCurrentRow(len(self.doc.layers) - 1 - self.doc.active)
+            return
+        self.doc.set_active(self._index_for_row(row))
+
+    def _item_double_clicked(self, item: QListWidgetItem):
+        if self._is_canvas_row(self.list.row(item)):
+            self.win.actions_by_name["canvas_properties"].trigger()
 
     def _item_changed(self, item: QListWidgetItem):
         """Called after the user renames a layer (double-click)."""
@@ -249,7 +294,8 @@ class LayersPanel(QWidget):
                 and event.button() == Qt.MouseButton.LeftButton):
             pos = event.position().toPoint()
             item = self.list.itemAt(pos)
-            if item is not None and _eye_rect(self.list.visualItemRect(item)).contains(pos):
+            if (item is not None and not self._is_canvas_row(self.list.row(item))
+                    and _eye_rect(self.list.visualItemRect(item)).contains(pos)):
                 if event.type() == QEvent.Type.MouseButtonRelease:
                     idx = self._index_for_row(self.list.row(item))
                     self.doc.set_layer_props(idx, visible=not self.doc.layers[idx].visible)

@@ -110,13 +110,45 @@ importing it — that avoids circular imports.
 @dataclass
 class Layer:
     name: str
-    image: QImage       # always Format_ARGB32_Premultiplied, same size as the document
+    image: QImage       # always Format_ARGB32_Premultiplied, any size
     visible: bool = True
     opacity: float = 1.0
+    x: int = 0          # where the image's top-left corner is on the canvas
+    y: int = 0
+    rect                # property: QRect(x, y, width, height) in canvas coordinates
 ```
 
-`layers[0]` is the **bottom** layer (normally called `"canvas"`); the last one is on top.
-The Layers panel shows them reversed (top layer at the top of the list).
+`layers[0]` is the **bottom** layer; the last one is on top. The Layers panel shows them
+reversed (top layer at the top of the list).
+
+### The canvas and free-size layers
+
+The **canvas** is not a layer. It is the document's `width` × `height` (the size of the
+image you export) and `canvas_color` (`None` = transparent), which is drawn under all
+layers. The Layers panel shows it as a fixed bottom row; it can't be deleted, hidden or
+moved, and double-clicking it opens **Canvas Properties** (`dialogs.CanvasDialog`).
+
+Layers have their **own size and position**. They can stick out past the canvas: those
+pixels are kept but not shown or exported. That happens when you make the canvas smaller
+(Canvas Size, Crop), move a layer with the Move tool, or paste a picture bigger than the
+canvas. Making the canvas bigger again brings the hidden pixels back.
+
+One rule keeps the rest of the code simple: **every layer always covers the whole
+canvas** (`document.cover(layer, rect)` grows it with transparent pixels when needed).
+So every tool, filter and selection works in **canvas coordinates** and only has to
+subtract the layer's `(x, y)` to find the pixels: `doc.layer_region(index, rect)` does
+that for reading, `PixelsAction` and `StrokeAction` for writing (the stroke painter is
+translated by `-(x, y)`, both live and in replay). Every operation that changes the
+canvas or a layer's position calls `cover` at the end, and `Document.__init__` calls it
+for loaded layers.
+
+To keep layers from growing without end:
+- `offset_layer` (the Move tool) calls `document.trim(layer, canvas)` before `cover`: it
+  cuts fully transparent pixels outside the canvas (numpy alpha scan).
+- `scale` (Resize Image) trims too, and if a scaled layer would be bigger than
+  `MAX_LAYER_PIXELS` (64 M pixels) it first cuts that layer to the canvas. Without this,
+  "crop a big photo to a small part, then enlarge it" scaled the hidden rest of the photo
+  as well and could take gigabytes. The status bar names the layers that were cut.
 
 All layer images use **`ARGB32_Premultiplied`** (`imageops.WORK_FORMAT`) because that's
 the fastest format for `QPainter` to draw with. Anything coming in (opened files,
@@ -140,7 +172,7 @@ The code relies on this everywhere:
 |---|---|---|
 | `changed(QRect)` | pixels changed (`QRect()` = "everything") | canvas (repaint that area), Analysis tab |
 | `layers_changed()` | layer list/props/active layer changed | Layers panel (rebuild, debounced), Analysis |
-| `size_changed()` | width/height changed (crop, rotate, resize) | canvas (refit), status bar |
+| `size_changed()` | canvas width/height changed (crop, rotate, resize) | canvas (refit), status bar |
 | `selection_changed()` | selection rectangle changed | canvas (marching ants), Analysis panel |
 | `meta_changed()` | saved/unsaved state changed | relayed by `Project.meta_changed` → tab and window title |
 
@@ -156,15 +188,27 @@ The code relies on this everywhere:
   state, so it must give the same result every time — capture settings by value, not
   by reading `self.tools` when it runs (random effects take a `seed`). `inverse`
   (optional) exactly undoes `fn`, e.g. a flip is its own inverse.
-- **Layer operations** — `add_layer`, `delete_layer`, `duplicate_layer`, `move_layer`,
-  `merge_down`, `flatten` and `transform_all` (rotate/flip/resize/crop/canvas size) each
+- **Layer operations** — `add_layer` (optionally an image at a position), `delete_layer`,
+  `duplicate_layer`, `move_layer` (up/down in the list), `offset_layer` (Move tool),
+  `merge_down` (the result covers both layers) and `flatten` (cut to the canvas) each
   record an `FnAction` with a `do(doc)` function and, when one exists, an exact
   `undo(doc)` function.
+- **Canvas operations** — `set_canvas_color`, `resize_canvas` (anchor), `crop`, `scale`,
+  `rotate`, `flip`. All go through `_transform_all(fn, …)`, where `fn(layer, w, h)`
+  changes one layer's image *and* position. Rotate/flip move each layer around the canvas
+  (e.g. 90° clockwise: `x' = h - y - layer_h, y' = x`) and are exactly reversible. Canvas
+  Size and Crop only move layers and change the size, so making the canvas smaller is
+  exactly reversible; making it bigger may grow layers (`cover`) and is undone by replay.
 - **`commit_stroke(...)`** — called by the canvas when a stroke ends; records the stroke's
   points and style.
 - **`set_layer_props(index, name=…, visible=…, opacity=…)`** — undoable property changes.
-- **`composite(background=None, rect=None)`** — flattens visible layers into one image
-  (used for export, copy merged, the color picker and the histogram).
+- **`composite(background=None, rect=None, canvas=True)`** — the canvas color plus the
+  visible layers, cut to the canvas (or `rect`) — used for export, copy merged, the color
+  picker and the histogram. `paint(p)` draws the same with any painter (branch
+  thumbnails).
+- **`layer_region(index, rect)` / `layer_key(index)`** — read a layer's pixels under a
+  canvas rectangle; a key that changes when its pixels or position change (background
+  filters and previews check it before using a result).
 - **`set_preview(index, image)`** — temporarily *displays* a different image for one layer
   without changing it. The Filters/Effects panels use this for their preview; `apply_to_layer` and
   undo clear it.
@@ -267,13 +311,17 @@ re-fits whenever the window is resized.
 
 ### Painting (`paintEvent`)
 
-1. Fill the background, then a checkerboard where the image is (shows transparency).
-2. Work out which part of the image is actually exposed (`src`) and draw only that part
-   of each visible layer, with the layer's opacity. Smooth scaling is used only when
-   zoomed out; zoomed in stays pixel-sharp.
+1. Fill the background, then a checkerboard where the canvas is (shows transparency),
+   then the canvas color if it has one.
+2. Work out which part of the canvas is actually exposed (`src`) and draw only that part
+   of each visible layer (at its `x, y`), with the layer's opacity. Nothing outside the
+   canvas is drawn. Smooth scaling is used only when zoomed out; zoomed in stays
+   pixel-sharp.
 3. Pixel grid at ≥ 800 % (toggle in Utility panel).
 4. Text-tool preview (semi-transparent text following the mouse).
-5. Selection "marching ants" (animated by a 150 ms timer) and the round brush cursor.
+5. The canvas border: a dark line with a light line outside it, so the edge of the image
+   shows on light and dark themes and around a transparent canvas.
+6. Selection "marching ants" (animated by a 150 ms timer) and the round brush cursor.
 
 ### Mouse → tools
 
@@ -293,6 +341,7 @@ tip on the hotspot and painted in the pen color. It is cached per color, because
 | picker | reads the composite pixel → `tools.color` |
 | fill | `imageops.flood_fill` on the layer region via `doc.apply_to_layer` |
 | text | stamps `tools.text` at the click via `doc.apply_to_layer` |
+| move | drags the active layer: changes its `x, y` directly as a preview (like a stroke changes its image), then puts it back and records `doc.offset_layer(dx, dy)` on release. Arrow keys nudge 1 px (Shift: 10 px); Esc cancels a drag |
 | pan (or Space / middle button) | drags `offset` |
 
 ### How a stroke works
@@ -300,7 +349,9 @@ tip on the hotspot and painted in the pen color. It is cached per color, because
 This is the most "clever" part of the code, so here it is step by step:
 
 1. **Press** (`_begin_stroke`): keep `before = layer.image`, make `working = before.copy()`,
-   and put `working` into the layer. Store the point list in a `_Stroke`.
+   and put `working` into the layer. Store the point list in a `_Stroke`, and the layer's
+   position (`origin`): points are in canvas coordinates, so drawing on `working`
+   translates the painter by `-origin`.
 2. **Move** (`_render_stroke`): add the point and redraw what changed.
    - **Line / rectangle / ellipse**: rebuild the shape from the first to the last point,
      **restore** `working` from `before` inside `bounds ∪ previous bounds`, and draw the
@@ -347,7 +398,7 @@ transparency instead of color).
   - `make_pen()` builds the `QPen` from the settings, `make_font()` the `QFont`
     (font size is in **image pixels**, not points).
 - **Tools only work while their panel is open.** `TOOL_PANEL` maps each tool to the panel
-  it needs: "Text" for the text tool, nothing for pan, "Drawing" for all the others
+  it needs: "Text" for the text tool, nothing for pan and move, "Drawing" for all the others
   (you pick them there). `MainWindow` keeps `tools.open_panels` up to date;
   `tools.needed_panel()` returns the closed panel the current tool needs, or `None`. The
   canvas checks it in `mousePressEvent` (does nothing and shows "Open the … panel" in the
@@ -865,7 +916,10 @@ clears it) and the text itself; all stored in `ToolState`.
   (eye icon · thumbnail · name; hidden layers are dimmed). Clicks on the eye are caught by
   an event filter on the list's viewport (so they toggle visibility without selecting the
   row); double-click on the name renames. Both go through `doc.set_layer_props`, so they're
-  undoable.
+  undoable. The last row is the **canvas** (size and fill color, no eye). It is only
+  enabled, not selectable: `_row_changed` puts the selection back on the active layer, and
+  double-clicking it triggers the `canvas_properties` action. Layer thumbnails show only
+  the part of the layer on the canvas.
 - `BranchesPanel` — the project's branches (thumbnail · name · size, drawn by
   `_BranchDelegate`). Click switches, double-click renames, buttons trigger the
   `new_branch` / `rename_branch` / `delete_branch` actions. Only the current branch's
@@ -885,7 +939,14 @@ them straight into a `MainWindow`; otherwise show the `WelcomeWindow`. The welco
 calls back into `main()`'s `open_editor`, which lazily creates the main window, runs the
 New/Open dialog, and only closes the welcome window if a project actually got opened.
 
-**New Project dialog** (`dialogs.py`): three `CATEGORIES` (Display / Printing /
+**Canvas Properties** (`dialogs.CanvasDialog`): width, height, keep aspect ratio,
+"Scale the image" (on = `doc.scale`, i.e. Resize Image; off = `doc.resize_canvas` with the
+anchor, i.e. Canvas Size) and the fill color (Transparent or a color). Image → Resize
+Image… and Canvas Size… open it with "Scale the image" on or off. Color and size are two
+undo steps.
+
+**New Project dialog** (`dialogs.py`): the "Canvas color" choice becomes the canvas's
+fill color; the project starts with one empty layer. three `CATEGORIES` (Display / Printing /
 Photography). Each defines its first combo (aspect ratio or paper size) and the function
 `resolutions(category, option, portrait)` produces the second combo's entries.
 Editing the width/height spin boxes switches the resolution combo to "Custom".
@@ -894,10 +955,10 @@ Editing the width/height spin boxes switches the resolution combo to "Custom".
 **`.mpillow` file** = a normal **zip** file you can open with any archive tool:
 
 ```
-manifest.json        {"format": "magical-pillow", "version": 2, "name", "current",
-                      "branches": [{"name", "width", "height", "active",
-                                    "layers": [{"name", "visible", "opacity", "file"}, …]}, …]}
-layers/0000.png      a layer image (full size, with alpha), bottom layer first
+manifest.json        {"format": "magical-pillow", "version": 3, "name", "current",
+                      "branches": [{"name", "width", "height", "canvas_color", "active",
+                                    "layers": [{"name", "visible", "opacity", "x", "y", "file"}, …]}, …]}
+layers/0000.png      a layer image (its own size, with alpha), bottom layer first
 layers/0001.png      …
 preview.png          256-px thumbnail of the current branch, flattened
 ```
@@ -905,8 +966,12 @@ preview.png          256-px thumbnail of the current branch, flattened
 A layer that is still identical in several branches (same `QImage.cacheKey()`) is written
 once and referenced by each; loading shares it again, so it stays one copy in memory.
 `Project.save()` / `Project.load()` handle it; `load()` also reads version 1 files (no
-`"branches"`: one image, which becomes the branch "main"). `Project.from_image()` opens a
-regular image as a one-layer project. Export (File → Export) flattens with `composite()` and
+`"branches"`: one image, which becomes the branch "main") and version 2 files (no
+`canvas_color`, `x`, `y`: transparent canvas, layers at 0, 0). Before version 3 the bottom
+layer was a pixel layer named "canvas"; loading renames it "background" so it isn't
+confused with the canvas row. `canvas_color` is `"#AARRGGBB"` or `null`.
+`Project.from_image()` opens a regular image as a transparent canvas of the image's size
+with the image as one layer (named after the file). Export (File → Export) flattens with `composite()` and
 adds a white background for formats without transparency (JPEG, BMP).
 
 ---

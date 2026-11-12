@@ -21,7 +21,7 @@ from .document import Document, Layer
 from .imageops import WORK_FORMAT
 
 PROJECT_EXT = ".mpillow"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 FIRST_BRANCH = "main"
 
 
@@ -121,7 +121,9 @@ class Project(QObject):
         written: dict[int, str] = {}    # QImage.cacheKey() -> file in the zip
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
             for doc in self.branches:
+                color = doc.canvas_color
                 entry = {"name": doc.name, "width": doc.width, "height": doc.height,
+                         "canvas_color": color.name(QColor.NameFormat.HexArgb) if color is not None else None,
                          "active": doc.active, "layers": []}
                 for layer in doc.layers:
                     key = layer.image.cacheKey()
@@ -129,7 +131,8 @@ class Project(QObject):
                         written[key] = f"layers/{len(written):04d}.png"
                         zf.writestr(written[key], _png_bytes(layer.image), compress_type=zipfile.ZIP_STORED)
                     entry["layers"].append({"name": layer.name, "visible": layer.visible,
-                                            "opacity": layer.opacity, "file": written[key]})
+                                            "opacity": layer.opacity, "x": layer.x, "y": layer.y,
+                                            "file": written[key]})
                 manifest["branches"].append(entry)
             zf.writestr("manifest.json", json.dumps(manifest, indent=2))
             zf.writestr("preview.png", _png_bytes(self.doc.composite().scaled(
@@ -163,10 +166,16 @@ class Project(QObject):
                     if f not in images:
                         images[f] = QImage.fromData(zf.read(f), "PNG").convertToFormat(WORK_FORMAT)
                     layers.append(Layer(le["name"], QImage(images[f]), le.get("visible", True),
-                                        le.get("opacity", 1.0)))
+                                        le.get("opacity", 1.0), int(le.get("x", 0)), int(le.get("y", 0))))
                 if not layers:
                     raise ValueError(f"Branch “{e.get('name')}” contains no layers")
+                if m.get("version", 1) < 3 and layers[0].name == "canvas":
+                    # Before version 3 the bottom layer was a pixel layer called "canvas".
+                    # Now the canvas is the frame under all layers, so give it another name.
+                    layers[0].name = "background"
+                color = e.get("canvas_color")
                 docs.append(Document(e.get("name") or FIRST_BRANCH, int(e["width"]), int(e["height"]),
+                                     QColor(color) if color else None,
                                      layers=layers, active=int(e.get("active", 0))))
         if not docs:
             raise ValueError("Project contains no branches")
@@ -183,13 +192,14 @@ class Project(QObject):
         if img.isNull():
             raise ValueError(f"Could not read image: {path}")
         doc = Document(FIRST_BRANCH, img.width(), img.height(),
-                       layers=[Layer("canvas", img.convertToFormat(WORK_FORMAT))])
+                       layers=[Layer(Path(path).stem or "image", img.convertToFormat(WORK_FORMAT))])
         project = cls(Path(path).stem, doc)
         project.path = Path(path)
         return project
 
     @classmethod
     def new(cls, name: str, width: int, height: int, background: QColor | None = QColor("white")) -> "Project":
+        """A canvas filled with `background` (None = transparent) with one empty layer."""
         return cls(name, Document(FIRST_BRANCH, width, height, background))
 
 

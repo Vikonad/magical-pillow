@@ -41,6 +41,7 @@ class _Stroke:
     last_bounds: QRect = field(default_factory=QRect)
     constrain: bool = False
     trail: BrushTrail | None = None      # brush/eraser: the points, made fast to redraw
+    origin: QPoint = field(default_factory=QPoint)   # where the layer sits on the canvas
 
 
 class CanvasView(QWidget):
@@ -62,6 +63,7 @@ class CanvasView(QWidget):
         self._pan_last: QPointF | None = None
         self._space = False
         self._select_start: QPointF | None = None
+        self._move: tuple | None = None     # Move tool drag: (layer index, start point, x, y)
         self._hover: QPointF | None = None  # image coords
         self._ants = 0
 
@@ -202,6 +204,8 @@ class CanvasView(QWidget):
         target = self.image_rect_to_widget(self.doc.rect)
         p.setBrushOrigin(target.topLeft())
         p.fillRect(target, self._checker)
+        if self.doc.canvas_color is not None:
+            p.fillRect(target, self.doc.canvas_color)
 
         # Only draw the part of the image that is exposed.
         exposed = QRectF(self.to_image(QPointF(e.rect().topLeft())),
@@ -214,8 +218,14 @@ class CanvasView(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.zoom < 1.0)
             for i, layer in enumerate(self.doc.layers):
                 if layer.visible and layer.opacity > 0:
+                    # Layers can be bigger than the canvas or (while the Move tool drags
+                    # one) not cover all of it: draw only the part on the canvas.
+                    part = src.intersected(layer.rect)
+                    if part.isEmpty():
+                        continue
                     p.setOpacity(layer.opacity)
-                    p.drawImage(QRectF(src), self.doc.layer_image_for_display(i), QRectF(src))
+                    p.drawImage(QRectF(part), self.doc.layer_image_for_display(i),
+                                QRectF(part.translated(-layer.x, -layer.y)))
             p.setOpacity(1.0)
             if self.show_pixel_grid and self.zoom >= 8:
                 pen = QPen(QColor(128, 128, 128, 90), 0)
@@ -230,9 +240,13 @@ class CanvasView(QWidget):
                 paint_text(p, self._hover, self._text_params())
             p.restore()
 
-        p.setPen(QPen(QColor(0, 0, 0, 120), 1))
+        # The canvas border: a dark line with a light line around it, so the edge of the
+        # image shows on any background (light or dark theme, transparent canvas).
         p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 170), 1))
         p.drawRect(target.adjusted(-0.5, -0.5, 0.5, 0.5))
+        p.setPen(QPen(QColor(255, 255, 255, 140), 1))
+        p.drawRect(target.adjusted(-1.5, -1.5, 1.5, 1.5))
 
         sel = self._live_selection()
         if sel is not None:
@@ -309,7 +323,7 @@ class CanvasView(QWidget):
         tool = self.tools.tool
         style = StrokeStyle.from_tools(self.tools, tool == "eraser")
         s = self._stroke = _Stroke(tool, self.doc.active, before, working, style, self.doc.work_rect(),
-                                   [pt], constrain=constrain)
+                                   [pt], constrain=constrain, origin=QPoint(layer.x, layer.y))
         if tool in ("brush", "eraser"):
             s.trail = BrushTrail(pt, style)
             s.points = s.trail.points      # one list: the trail adds the points
@@ -338,9 +352,11 @@ class CanvasView(QWidget):
         s.last_bounds = bounds
         if dirty.isEmpty():     # e.g. the brush is outside the image (and an empty source
             return              # rectangle would make drawImage() copy the whole image)
+        # Points and rects are in canvas coordinates; the layer image starts at s.origin.
         p = QPainter(s.working)
+        p.translate(-s.origin)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.drawImage(dirty.topLeft(), s.before, dirty)   # undo the previous preview of the shape
+        p.drawImage(dirty.topLeft(), s.before, dirty.translated(-s.origin))   # undo the previous preview
         clip = dirty.intersected(s.clip)
         if not clip.isEmpty():
             p.setClipRect(clip)
@@ -358,8 +374,9 @@ class CanvasView(QWidget):
             bounds = shape_bounds(kind, geom, s.style).intersected(self.doc.rect)
             if not bounds.isEmpty():
                 p = QPainter(s.working)
+                p.translate(-s.origin)
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-                p.drawImage(bounds.topLeft(), s.before, bounds)
+                p.drawImage(bounds.topLeft(), s.before, bounds.translated(-s.origin))
                 clip = bounds.intersected(s.clip)
                 if not clip.isEmpty():
                     p.setClipRect(clip)
@@ -394,6 +411,8 @@ class CanvasView(QWidget):
             self.setCursor(Qt.CursorShape.BlankCursor if self.tools.width * self.zoom > 4 else Qt.CursorShape.CrossCursor)
         elif self.tools.tool == "fill":
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif self.tools.tool == "move":
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -424,6 +443,9 @@ class CanvasView(QWidget):
             self._fill(pt)
         elif tool == "text":
             self._commit_text(pt)
+        elif tool == "move":
+            layer = self.doc.active_layer
+            self._move = (self.doc.active, pt, layer.x, layer.y)
 
     def mouseMoveEvent(self, e):
         pos = e.position()
@@ -446,6 +468,8 @@ class CanvasView(QWidget):
             else:
                 self._stroke.points[1:] = [pt]
             self._render_stroke()
+        elif self._move is not None:
+            self._drag_layer(pt)
         elif self.tools.tool == "picker" and e.buttons() & Qt.MouseButton.LeftButton:
             self._pick(pt)
         self._emit_cursor_info(pt)
@@ -474,6 +498,10 @@ class CanvasView(QWidget):
             return
         if self._stroke is not None:
             self._end_stroke()
+        elif self._move is not None:
+            dx, dy = self._drag_layer(self.to_image(e.position()))
+            self._cancel_move()
+            self.doc.offset_layer(self.doc.active, dx, dy)
         elif self._select_start is not None:
             start, self._select_start = self._select_start, None
             end = self.to_image(e.position())
@@ -491,8 +519,15 @@ class CanvasView(QWidget):
         if e.key() == Qt.Key.Key_Space and not e.isAutoRepeat():
             self._space = True
             self._update_cursor()
+        elif (e.key() in self._NUDGE and self.tools.tool == "move" and self._move is None
+              and self.tools.needed_panel() is None):
+            step = 10 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+            dx, dy = self._NUDGE[e.key()]
+            self.doc.offset_layer(self.doc.active, dx * step, dy * step)
         elif e.key() == Qt.Key.Key_Escape:
-            if self._stroke is not None:
+            if self._move is not None:
+                self._cancel_move()
+            elif self._stroke is not None:
                 self.cancel_stroke()
             elif self._select_start is not None:
                 self._select_start = None
@@ -508,6 +543,30 @@ class CanvasView(QWidget):
             self._update_cursor()
         else:
             super().keyReleaseEvent(e)
+
+    # ------------------------------------------------------------------ move tool
+    _NUDGE = {Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0), Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1)}
+
+    def _drag_layer(self, pt: QPointF) -> tuple[int, int]:
+        """Show the dragged layer moved to follow the mouse; returns the move in whole pixels.
+
+        Like a stroke, this changes the layer directly for the preview; the real, undoable
+        move is recorded on release (`Document.offset_layer`) after putting it back.
+        """
+        index, start, x, y = self._move
+        dx, dy = round(pt.x() - start.x()), round(pt.y() - start.y())
+        layer = self.doc.layers[index]
+        if (layer.x, layer.y) != (x + dx, y + dy):
+            layer.x, layer.y = x + dx, y + dy
+            self.update()
+        return dx, dy
+
+    def _cancel_move(self):
+        index, _start, x, y = self._move
+        self._move = None
+        layer = self.doc.layers[index]
+        layer.x, layer.y = x, y
+        self.update()
 
     # ------------------------------------------------------------------ pick / fill
     def _pixel(self, pt: QPointF) -> QPoint | None:

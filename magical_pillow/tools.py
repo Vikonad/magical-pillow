@@ -15,13 +15,14 @@ TOOLS = {
     "picker": ("Picker", "I"),
     "text": ("Text", "T"),
     "select": ("Select", "M"),
+    "move": ("Move", "V"),
     "pan": ("Pan", "H"),
 }
 
 # The panel that has to be open for a tool to work on the canvas (None = always works).
 # You pick tools in the Drawing panel, and type text in the Text panel, so you can't draw
-# or write while that panel is closed.
-TOOL_PANEL = {tid: "Drawing" for tid in TOOLS} | {"text": "Text", "pan": None}
+# or write while that panel is closed. Pan and Move don't need a panel.
+TOOL_PANEL = {tid: "Drawing" for tid in TOOLS} | {"text": "Text", "pan": None, "move": None}
 
 PEN_STYLES = {
     "Solid": Qt.PenStyle.SolidLine,

@@ -20,8 +20,12 @@ Requires Python 3.10+.
 ## Features
 
 - Projects with presets for **Display**, **Printing** (paper size + DPI) and **Photography** (megapixels)
-- **Layers**: add, delete, duplicate, reorder, rename, hide, opacity, merge down, flatten
-- **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, pan
+- **Canvas**: the base of every project, always the bottom row in Layers. It sets the image size
+  and has a fill color (transparent by default) and a visible border. Double-click it to change them
+- **Layers**: add, delete, duplicate, reorder, rename, hide, opacity, merge down, flatten. Layers can
+  be bigger than the canvas: pixels outside it are kept, just not shown, so shrinking the canvas
+  loses nothing; move layers with the Move tool (V, arrow keys nudge)
+- **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, move, pan
 - Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
 - **Filters** (65), in groups, each with its own settings, Reset and an optional live preview.
   They run in the background, so the window stays smooth, and apply only to the selection
@@ -56,7 +60,7 @@ Requires Python 3.10+.
   - *Special Stylization*: 3D anaglyph, chromatic aberration, vaporwave, retro 8-bit
     pixels, stencil / silhouette, double exposure, tilt-shift miniature
   - *Other*: pixelate, add noise, vignette
-- **Transformations**: rotate, flip, resize image, canvas size, crop to selection
+- **Transformations**: rotate, flip, resize image, canvas size, crop to selection (all in Canvas Properties too)
 - Clipboard: cut / copy / copy merged / paste as new layer
 - **Branches**: keep variations of a design in one project file, e.g. an Instagram post plus
   a reel cover and a YouTube thumbnail made from it, each with its own size, layers and history
@@ -76,7 +80,8 @@ Not implemented yet: Animations, AI tools.
 | L | Line | T | Text |
 | R | Rectangle | M | Select |
 | O | Ellipse | H | Pan |
-| `[` / `]` | Brush size | X | Swap pen/fill colors |
+| V | Move layer (arrows nudge, Shift ×10) | `[` / `]` | Brush size |
+| X | Swap pen/fill colors | | |
 | Space + drag / middle mouse | Pan | Ctrl + wheel | Zoom |
 | Shift (while drawing) | Constrain angle / square | Esc | Cancel stroke / deselect |
 

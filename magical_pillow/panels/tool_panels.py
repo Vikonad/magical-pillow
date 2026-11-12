@@ -203,8 +203,11 @@ class _LayerPreview:
 
     def request(self, doc, op):
         self._gen += 1
-        gen, index, rect = self._gen, doc.active, doc.work_rect()
-        base = QImage(doc.layers[index].image)   # shares pixels: free
+        gen, index = self._gen, doc.active
+        layer = doc.layers[index]
+        base = QImage(layer.image)               # shares pixels: free
+        key = doc.layer_key(index)
+        rect = doc.work_rect().translated(-layer.x, -layer.y)   # in layer coordinates
 
         def work():                              # worker thread
             return _compose(base, rect, op(base.copy(rect)))
@@ -212,8 +215,8 @@ class _LayerPreview:
         def done(img):                           # UI thread
             if gen != self._gen or doc.disposed or index >= len(doc.layers):
                 return
-            if doc.layers[index].image.cacheKey() != base.cacheKey():
-                return   # the layer changed; a new request is on its way
+            if doc.layer_key(index) != key:
+                return   # the layer changed or moved; a new request is on its way
             doc.set_preview(index, img)
             self._shown_on = doc
 

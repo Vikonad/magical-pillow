@@ -22,11 +22,9 @@ def _branch_thumbnail(doc) -> QIcon:
     p = QPainter(img)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     p.scale(scale, scale)
-    for layer in doc.layers:
-        if layer.visible and layer.opacity > 0:
-            p.setOpacity(layer.opacity)
-            p.drawImage(0, 0, layer.image)
-    p.setOpacity(1)
+    p.setClipRect(doc.rect)     # layers can reach past the canvas
+    doc.paint(p)
+    p.setClipping(False)
     p.resetTransform()
     p.setPen(QColor(128, 128, 128, 160))
     p.drawRect(img.rect().adjusted(0, 0, -1, -1))   # so a white image still shows its shape

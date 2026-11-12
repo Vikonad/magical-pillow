@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, Q
 
 from . import effects, imageops, jobs
 from .canvas import CanvasView
-from .dialogs import NewProjectDialog, ResizeDialog
+from .dialogs import CanvasDialog, NewProjectDialog
 from .document import Document, Layer, new_image
 from .panels.branches_panel import BranchesPanel
 from .panels.info_panels import AnalysisPanel
@@ -202,6 +202,8 @@ class MainWindow(QMainWindow):
         A("zoom_fit", "&Fit to Window", lambda: self.canvas.fit(), "Ctrl+0")
         A("zoom_100", "&Actual Size (100%)", lambda: self.canvas.actual_size(), "Ctrl+1")
         # Image
+        A("canvas_properties", "Canvas &Properties…", self.canvas_properties,
+          tip="Size and fill color of the canvas (also: double-click the canvas row in Layers)")
         A("resize_image", "&Resize Image…", self.resize_image)
         A("canvas_size", "&Canvas Size…", self.canvas_size)
         A("crop", "Crop to &Selection", self.crop, "Ctrl+Shift+X")
@@ -377,7 +379,7 @@ class MainWindow(QMainWindow):
             t = d.toggleViewAction()
             t.setText(label)
             view.addAction(t)
-        menu("&Image", ["resize_image", "canvas_size", "crop", None, "rotate_cw", "rotate_ccw", "rotate_180",
+        menu("&Image", ["canvas_properties", "resize_image", "canvas_size", "crop", None, "rotate_cw", "rotate_ccw", "rotate_180",
                         "flip_image_h", "flip_image_v", None, "flatten"])
         menu("&Layer", ["new_layer", "duplicate_layer", "delete_layer", None, "layer_up", "layer_down",
                         "merge_down", None, "flip_layer_h", "flip_layer_v", "rotate_layer_180"])
@@ -714,11 +716,9 @@ class MainWindow(QMainWindow):
             self.create_project(dlg.project_name(), *dlg.project_size(), dlg.background())
 
     def create_project(self, name, w, h, background):
-        project = Project.new(name, w, h, background)
-        doc = project.doc
-        doc.layers.append(Layer("layer 1", new_image(w, h)))
-        doc.active = 1
-        self.add_project(project)
+        """A new project: a canvas filled with `background` (None = transparent) and one
+        empty layer on it."""
+        self.add_project(Project.new(name, w, h, background))
 
     def open_dialog(self):
         flt = f"Projects and images (*{PROJECT_EXT} {_image_filter()});;Magical Pillow Project (*{PROJECT_EXT});;" \
@@ -801,23 +801,21 @@ class MainWindow(QMainWindow):
         self._add_image_layer(img, Path(path).stem)
 
     def _add_image_layer(self, img, name):
+        """Add `img` as a new layer: at the selection, or centered on the canvas. A picture
+        bigger than the canvas is kept whole (move it with the Move tool)."""
         doc = self.doc
-        layer_img = new_image(doc.width, doc.height)
         if doc.selection is not None:
             pos = doc.selection.topLeft()
         else:
             pos = QRect(0, 0, img.width(), img.height()).translated(
                 (doc.width - img.width()) // 2, (doc.height - img.height()) // 2).topLeft()
-        p = QPainter(layer_img)
-        p.drawImage(pos, img)
-        p.end()
-        doc.add_layer(name, layer_img)
+        doc.add_layer(name, img.convertToFormat(imageops.WORK_FORMAT), pos=pos)
         doc.set_selection(QRect(pos, img.size()))
 
     # ================================================================== edit
     def copy(self, merged: bool = False):
         rect = self.doc.work_rect()
-        img = self.doc.composite(rect=rect) if merged else self.doc.active_layer.image.copy(rect)
+        img = self.doc.composite(rect=rect) if merged else self.doc.layer_region(self.doc.active, rect)
         QGuiApplication.clipboard().setImage(img)
         self.statusBar().showMessage(f"Copied {rect.width()} × {rect.height()}", 2500)
 
@@ -838,25 +836,36 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("The clipboard does not contain an image.", 3000)
             return
         if self.doc is None:
-            layer = Layer("canvas", img.convertToFormat(imageops.WORK_FORMAT))
+            layer = Layer("pasted", img.convertToFormat(imageops.WORK_FORMAT))
             self.add_project(Project("Pasted image", Document(FIRST_BRANCH, img.width(), img.height(),
                                                               layers=[layer])))
         else:
             self._add_image_layer(img, "pasted")
 
     # ================================================================== image
+    def canvas_properties(self, scale: bool = False):
+        """The canvas's size and fill color. Resize Image and Canvas Size open this dialog
+        with "Scale the image" on or off."""
+        doc = self.doc
+        dlg = CanvasDialog(doc.width, doc.height, doc.canvas_color, scale, parent=self)
+        if not dlg.exec():
+            return
+        doc.set_canvas_color(dlg.chosen_color())
+        if dlg.size_changed():
+            if dlg.scale_image():
+                cut = doc.scale(*dlg.chosen_size())
+                if cut:
+                    self.statusBar().showMessage(
+                        f"Pixels outside the canvas were removed from {', '.join(cut)}: "
+                        "scaled, they would have been too big.", 8000)
+            else:
+                doc.resize_canvas(*dlg.chosen_size(), *dlg.anchor_xy())
+
     def resize_image(self):
-        dlg = ResizeDialog("Resize Image", self.doc.width, self.doc.height, with_anchor=False, parent=self)
-        if dlg.exec():
-            w, h = dlg.chosen_size()
-            self.doc.transform_all(lambda img: img.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                                          Qt.TransformationMode.SmoothTransformation),
-                                   "Resize image", (w, h))
+        self.canvas_properties(scale=True)
 
     def canvas_size(self):
-        dlg = ResizeDialog("Canvas Size", self.doc.width, self.doc.height, with_anchor=True, parent=self)
-        if dlg.exec():
-            self.doc.resize_canvas(*dlg.chosen_size(), *dlg.anchor_xy())
+        self.canvas_properties(scale=False)
 
     def crop(self):
         if self.doc.selection is None:
@@ -865,14 +874,10 @@ class MainWindow(QMainWindow):
         self.doc.crop(self.doc.selection)
 
     def _rotate(self, deg):
-        name = {90: "Rotate 90° CW", -90: "Rotate 90° CCW", 180: "Rotate 180°"}[deg]
-        # Rotating by multiples of 90° only moves pixels around, so it can be undone exactly.
-        self.doc.transform_all(lambda img: img.transformed(QTransform().rotate(deg)), name,
-                               inverse=lambda img: img.transformed(QTransform().rotate(-deg)))
+        self.doc.rotate(deg)
 
     def _flip_image(self, horizontal: bool):
-        fn = lambda img: flip(img, horizontal)   # flipping twice gives back the original
-        self.doc.transform_all(fn, "Flip horizontally" if horizontal else "Flip vertically", inverse=fn)
+        self.doc.flip(horizontal)
 
     def _flip_layer(self, horizontal: bool):
         fn = lambda region: flip(region, horizontal)
@@ -905,17 +910,20 @@ class MainWindow(QMainWindow):
         """
         if doc.disposed or index >= len(doc.layers):
             return
-        base = QImage(doc.layers[index].image)   # shares pixels (copy-on-write): free
-        rect = QRect(rect)
+        layer = doc.layers[index]
+        base = QImage(layer.image)                # shares pixels (copy-on-write): free
+        key = doc.layer_key(index)
+        rect = QRect(rect)                        # canvas coordinates
+        local = rect.translated(-layer.x, -layer.y)
 
         def work():                               # worker thread
             t = time.perf_counter()
-            out = op(base.copy(rect))
+            out = op(base.copy(local))
             return out, time.perf_counter() - t
 
         def done(res):                            # UI thread
             out, seconds = res
-            if doc.apply_result(op, name, index, rect, base, out, seconds):
+            if doc.apply_result(op, name, index, rect, key, out, seconds):
                 self.statusBar().showMessage(f"Applied {name}", 2500)
             elif not doc.disposed:
                 self._start_apply(doc, op, name, index, rect)
@@ -952,6 +960,7 @@ class MainWindow(QMainWindow):
             "<table cellspacing=4>" + rows +
             "<tr><td><b>[ / ]</b></td><td>Brush size</td></tr>"
             "<tr><td><b>X</b></td><td>Swap pen/fill colors</td></tr>"
+            "<tr><td><b>Arrows</b></td><td>Move tool: nudge the layer 1 px (Shift: 10 px)</td></tr>"
             "<tr><td><b>Space + drag</b></td><td>Pan (also middle mouse)</td></tr>"
             "<tr><td><b>Ctrl + wheel</b></td><td>Zoom</td></tr>"
             "<tr><td><b>Shift</b></td><td>Constrain line angle / square shapes</td></tr>"

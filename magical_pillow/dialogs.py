@@ -1,4 +1,4 @@
-"""Dialogs: New Project, Resize Image, Canvas Size."""
+"""Dialogs: New Project, Canvas Properties (canvas size, resize image, canvas color)."""
 from __future__ import annotations
 
 import math
@@ -9,6 +9,8 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSizePolicy, QSpinBox, QVBoxLayout, QWidget, QColorDialog)
+
+from .widgets import ColorButton
 
 MAX_SIDE = 30000
 
@@ -222,7 +224,7 @@ class NewProjectDialog(QDialog):
         form.addWidget(QLabel("Size:"))
         form.addLayout(size_row)
 
-        form.addWidget(QLabel("Background:"))
+        form.addWidget(QLabel("Canvas color:"))
         self.bg = QComboBox()
         self.bg.addItems(["White", "Transparent", "Black", "Custom…"])
         self.bg.activated.connect(self._bg_chosen)
@@ -309,7 +311,7 @@ class NewProjectDialog(QDialog):
 
     def _bg_chosen(self, idx):
         if self.bg.itemText(idx).startswith("Custom"):
-            c = QColorDialog.getColor(self._custom_bg, self, "Background color")
+            c = QColorDialog.getColor(self._custom_bg, self, "Canvas color")
             if c.isValid():
                 self._custom_bg = c
                 self.bg.setItemText(idx, f"Custom ({c.name()})")
@@ -332,36 +334,61 @@ class NewProjectDialog(QDialog):
         return QColor("white")
 
 
-# ---------------------------------------------------------------------------- resize dialogs
-class ResizeDialog(QDialog):
+# ---------------------------------------------------------------------------- canvas properties
+class CanvasDialog(QDialog):
+    """Canvas Properties: the size of the image and the canvas fill color.
+
+    Changing the size either *scales* the whole image (Resize Image) or only changes the
+    frame (Canvas Size): then the layers stay as they are, the anchor says where, and
+    pixels that fall outside the canvas are kept, just not shown.
+    """
     ANCHORS = {"Top left": (0, 0), "Top": (0.5, 0), "Top right": (1, 0),
                "Left": (0, 0.5), "Center": (0.5, 0.5), "Right": (1, 0.5),
                "Bottom left": (0, 1), "Bottom": (0.5, 1), "Bottom right": (1, 1)}
 
-    def __init__(self, title: str, w: int, h: int, with_anchor: bool, parent=None):
+    def __init__(self, w: int, h: int, color: QColor | None, scale: bool = False, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle("Canvas Properties")
         self.orig = (w, h)
+        self.orig_color = QColor(color) if color is not None else None
         lay = QFormLayout(self)
         self.w_spin = QSpinBox()
         self.h_spin = QSpinBox()
-        for s, v in ((self.w_spin, w), (self.h_spin, h)):
-            s.setRange(1, MAX_SIDE)
-            s.setSuffix(" px")
-            s.setValue(v)
+        for sp, v in ((self.w_spin, w), (self.h_spin, h)):
+            sp.setRange(1, MAX_SIDE)
+            sp.setSuffix(" px")
+            sp.setValue(v)
         self.keep = QCheckBox("Keep aspect ratio")
-        self.keep.setChecked(not with_anchor)
+        self.keep.setChecked(scale)
         self.w_spin.valueChanged.connect(lambda v: self._linked(self.h_spin, v * h / w))
         self.h_spin.valueChanged.connect(lambda v: self._linked(self.w_spin, v * w / h))
         lay.addRow("Width:", self.w_spin)
         lay.addRow("Height:", self.h_spin)
         lay.addRow("", self.keep)
-        self.anchor = None
-        if with_anchor:
-            self.anchor = QComboBox()
-            self.anchor.addItems(self.ANCHORS)
-            self.anchor.setCurrentText("Center")
-            lay.addRow("Anchor:", self.anchor)
+
+        self.scale = QCheckBox("Scale the image to the new size")
+        self.scale.setToolTip("On: every layer is stretched to fit (Resize Image).\n"
+                              "Off: only the canvas changes; the layers stay where they are (Canvas Size).")
+        self.scale.setChecked(scale)
+        lay.addRow("", self.scale)
+        self.anchor = QComboBox()
+        self.anchor.addItems(self.ANCHORS)
+        self.anchor.setCurrentText("Center")
+        self.anchor.setToolTip("Where the current image stays when the canvas gets bigger or smaller")
+        lay.addRow("Anchor:", self.anchor)
+        self.scale.toggled.connect(lambda on: self.anchor.setEnabled(not on))
+        self.anchor.setEnabled(not scale)
+
+        color_row = QHBoxLayout()
+        self.transparent = QCheckBox("Transparent")
+        self.color_btn = ColorButton(color if color is not None else QColor("white"), alpha=True)
+        self.transparent.toggled.connect(lambda on: self.color_btn.setEnabled(not on))
+        self.transparent.setChecked(color is None)
+        self.color_btn.setEnabled(color is not None)
+        color_row.addWidget(self.transparent)
+        color_row.addWidget(self.color_btn, 1)
+        lay.addRow("Fill color:", color_row)
+
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -372,8 +399,17 @@ class ResizeDialog(QDialog):
             with QSignalBlocker(other):
                 other.setValue(max(1, round(value)))
 
-    def chosen_size(self):
+    def chosen_size(self) -> tuple[int, int]:
         return self.w_spin.value(), self.h_spin.value()
 
-    def anchor_xy(self):
-        return self.ANCHORS[self.anchor.currentText()] if self.anchor else (0.5, 0.5)
+    def size_changed(self) -> bool:
+        return self.chosen_size() != self.orig
+
+    def scale_image(self) -> bool:
+        return self.scale.isChecked()
+
+    def anchor_xy(self) -> tuple[float, float]:
+        return self.ANCHORS[self.anchor.currentText()]
+
+    def chosen_color(self) -> QColor | None:
+        return None if self.transparent.isChecked() else QColor(self.color_btn.color())
