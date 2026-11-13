@@ -934,9 +934,7 @@ def page_curl(pim, corner="Bottom right", amount=30, radius=8, back="#f4f1ea"):
     the page (`back` color). The uncovered area becomes transparent. `amount` is how far
     along the diagonal it is curled; `radius` (% of the shorter side) is the roll's size."""
     def fn(a):
-        cv2 = _cv()
         h, w = a.shape[:2]
-        xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
         right, bottom = "right" in corner, "Bottom" in corner
         C = np.array([w - 1 if right else 0, h - 1 if bottom else 0], np.float32)
         d = np.array([w if right else -w, h if bottom else -h], np.float32)
@@ -944,45 +942,78 @@ def page_curl(pim, corner="Bottom right", amount=30, radius=8, back="#f4f1ea"):
         diag = float(np.hypot(w, h))
         R = max(1.0, min(w, h) * radius / 100)
         o = C - d * (amount / 100 * diag)                      # a point on the roll's axis
+        sigma = max(1.0, R * 0.5)                              # the shadow's blur
         # u: distance past the axis, towards the corner. The paper past the axis is
         # wrapped around a cylinder of radius R lying on the axis: paper at distance s
         # goes to angle s/R, seen from above at u = R sin(s/R); after half a turn it lies
         # flat again, upside down, going back over the page (u = πR − s).
-        u = (xs - o[0]) * d[0] + (ys - o[1]) * d[1]
+        # u = ux[x] + uy[y], the same float32 values as computing it per pixel.
+        ux = (np.arange(w, dtype=np.float32) - o[0]) * d[0]
+        uy = (np.arange(h, dtype=np.float32) - o[1]) * d[1]
 
-        def layer(s, valid):
-            """Source pixels for paper distance `s` (where `valid`), as premultiplied RGBA."""
-            mx = xs + d[0] * (s - u)
-            my = ys + d[1] * (s - u)
-            lay = _remap(a, mx, my, "transparent").astype(np.float32)
-            lay *= valid[..., None]
+        # Only the part of the picture the curl can reach changes: the roll and the flap
+        # (u ≥ πR − longest paper past the axis) plus the reach of the flap's blurred
+        # shadow. Everything else comes out exactly as it went in, so it is skipped.
+        reach = min(0.0, np.pi * R - float(ux.max() + uy.max())) - (4 * sigma + 2)
+        cols = np.nonzero(ux + uy.max() >= reach)[0]
+        rows = np.nonzero(uy + ux.max() >= reach)[0]
+        out = a.copy()
+        if len(cols) == 0 or len(rows) == 0:
+            return out
+        x0, x1, y0, y1 = int(cols[0]), int(cols[-1]) + 1, int(rows[0]), int(rows[-1]) + 1
+        alpha = np.ascontiguousarray(a[..., 3])
+
+        def geometry(ya, yb):
+            """Pixel coordinates, u and roll angles for box rows ya..yb (image rows)."""
+            xs = np.broadcast_to(np.arange(x0, x1, dtype=np.float32), (yb - ya, x1 - x0))
+            ys = np.broadcast_to(np.arange(ya, yb, dtype=np.float32)[:, None], (yb - ya, x1 - x0))
+            u = ux[x0:x1][None, :] + uy[ya:yb][:, None]
+            phi_f = np.arcsin(np.clip(u / R, -1, 1))           # front of the roll: 0..π/2
+            return xs, ys, u, (u >= 0) & (u <= R), phi_f, np.pi - phi_f   # back: π/2..π
+
+        def source(src, xs, ys, u, s, valid):
+            """Pixels of `src` for paper distance `s` (where `valid`)."""
+            lay = _remap(src, xs + d[0] * (s - u), ys + d[1] * (s - u), "transparent").astype(np.float32)
+            lay *= valid[..., None] if lay.ndim == 3 else valid
             return lay
+
+        # Pass 1: how much the flap and the back of the roll cover each pixel (alpha only).
+        cover = np.empty((y1 - y0, x1 - x0), np.float32)
+
+        def cover_part(ya, yb):
+            ya, yb = ya + y0, yb + y0
+            xs, ys, u, on_cyl, _phi_f, phi_b = geometry(ya, yb)
+            back_c = source(alpha, xs, ys, u, R * phi_b, on_cyl)
+            back_f = source(alpha, xs, ys, u, np.pi * R - u, u < 0)
+            cover[ya - y0:yb - y0] = (back_f + back_c) / 255
+        io._in_strips(y1 - y0, cover_part)
+        # Pass 2: the flap casts a soft shadow on the page under it (needs the whole area).
+        shadow = _soft_blur(np.clip(cover, 0, 1), sigma)
+        paper = _rgb01(back) * 255
 
         def over(top, below):
             return top + below * (1 - top[..., 3:4] / 255)
 
-        flat = a.astype(np.float32) * (u < 0)[..., None]
-        uc = np.clip(u / R, -1, 1)
-        on_cyl = (u >= 0) & (u <= R)
-        phi_f = np.arcsin(uc)                                  # front of the roll: 0..π/2
-        front = layer(R * phi_f, on_cyl)
-        front[..., :3] *= (1 - 0.45 * (phi_f / (np.pi / 2)) ** 2)[..., None]   # turns away from the light
-        phi_b = np.pi - phi_f                                  # back of the roll: π/2..π
-        back_c = layer(R * phi_b, on_cyl)
-        back_f = layer(np.pi * R - u, u < 0)                   # flap lying back over the page
-        paper = _rgb01(back) * 255
-        for lay, light in ((back_c, 0.7 + 0.3 * np.sin(phi_b)), (back_f, np.full_like(u, 0.97))):
-            # The back of the page: paper color with a faint see-through of the picture.
-            al = lay[..., 3:4] / 255
-            gray = _luma(lay[..., :3] / np.maximum(al, 1e-3))[..., None]
-            lay[..., :3] = (paper * 0.88 + gray * 0.12) * al * light[..., None]
-        # The flap casts a soft shadow on the page under it.
-        cover = (back_f[..., 3] + back_c[..., 3]) / 255
-        shadow = _gauss(np.clip(cover, 0, 1), max(1.0, R * 0.5))
-        flat[..., :3] *= (1 - 0.45 * shadow)[..., None]
-        out = over(back_f, over(back_c, over(front, flat)))
-        out[..., :3] = np.minimum(out[..., :3], out[..., 3:4])
-        return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+        # Pass 3: the picture, in strips.
+        def part(ya, yb):
+            ya, yb = ya + y0, yb + y0
+            xs, ys, u, on_cyl, phi_f, phi_b = geometry(ya, yb)
+            flat = a[ya:yb, x0:x1].astype(np.float32) * (u < 0)[..., None]
+            front = source(a, xs, ys, u, R * phi_f, on_cyl)
+            front[..., :3] *= (1 - 0.45 * (phi_f / (np.pi / 2)) ** 2)[..., None]   # turns away from the light
+            back_c = source(a, xs, ys, u, R * phi_b, on_cyl)
+            back_f = source(a, xs, ys, u, np.pi * R - u, u < 0)   # flap lying back over the page
+            for lay, light in ((back_c, 0.7 + 0.3 * np.sin(phi_b)), (back_f, np.full_like(u, 0.97))):
+                # The back of the page: paper color with a faint see-through of the picture.
+                al = lay[..., 3:4] / 255
+                gray = _luma(lay[..., :3] / np.maximum(al, 1e-3))[..., None]
+                lay[..., :3] = (paper * 0.88 + gray * 0.12) * al * light[..., None]
+            flat[..., :3] *= (1 - 0.45 * shadow[ya - y0:yb - y0])[..., None]
+            res = over(back_f, over(back_c, over(front, flat)))
+            res[..., :3] = np.minimum(res[..., :3], res[..., 3:4])
+            out[ya:yb, x0:x1] = np.clip(res + 0.5, 0, 255).astype(np.uint8)
+        io._in_strips(y1 - y0, part)
+        return out
     return io._premultiplied(fn)(pim)
 
 

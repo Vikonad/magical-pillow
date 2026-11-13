@@ -492,12 +492,3 @@ class UtilityPanel(_Panel):
         self.body.addWidget(layer)
         self.finish()
 
-
-class PlaceholderPanel(_Panel):
-    def __init__(self, title, text, win, parent=None):
-        super().__init__(title, win, parent)
-        lbl = QLabel(text)
-        lbl.setWordWrap(True)
-        lbl.setEnabled(False)
-        self.body.addWidget(lbl)
-        self.finish()

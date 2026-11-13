@@ -15,8 +15,10 @@ See docs/ARCHITECTURE.md, "Undo / redo".
 """
 from __future__ import annotations
 
+import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
@@ -31,6 +33,18 @@ CHECKPOINT_COST = 0.25                     # max seconds of replay before a new 
 CHECKPOINT_EVERY = 64                      # ... or after this many steps
 CHECKPOINT_BUDGET = 256 * 1024 * 1024      # bytes of pixel data checkpoints may hold
 MAX_LAYER_PIXELS = 64_000_000              # Resize Image cuts a bigger layer to the canvas (see scale)
+
+# Compressing checkpoint layers (see Document._compact) runs here, not on the UI thread:
+# zlib takes ~0.6 s for a 6000×4000 layer, and it lets go of Python's lock while it works.
+_pack_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pack")
+_pack_jobs = 0                     # jobs submitted and not finished (changed under _pack_lock)
+_pack_lock = threading.Lock()
+
+
+def packing() -> bool:
+    """True while checkpoint compression is still running. MainWindow waits for it before
+    giving freed memory back to the OS (a job frees its buffers when it ends)."""
+    return _pack_jobs > 0
 
 
 def new_image(w: int, h: int, color: QColor | None = None) -> QImage:
@@ -111,7 +125,8 @@ class DocState:
 
 
 def _pack(img: QImage) -> tuple:
-    data = zlib.compress(bytes(img.constBits()), 1)
+    """Compress `img`'s pixels. Safe on a worker thread: it only reads `img`."""
+    data = zlib.compress(img.constBits(), 1)   # reads the pixels in place, no extra copy
     return data, img.width(), img.height(), img.bytesPerLine(), img.format()
 
 
@@ -143,6 +158,7 @@ class Document(QObject):
     size_changed = Signal()
     selection_changed = Signal()
     meta_changed = Signal()        # clean state (saved / unsaved)
+    _packed = Signal(object)       # pack thread -> UI thread: a finished _compact job
 
     layers = _lazy("layers")
     width = _lazy("width")
@@ -164,8 +180,16 @@ class Document(QObject):
         # History list therefore replays once, not 20 times.
         self._pending: int | None = None
         self._keep: tuple | None = None   # active layer / selection to keep across a rebuild
+        # The state undo last left: (stack index, DocState). Redo starts from it instead of
+        # replaying, so "undo, look, redo" is instant even after a slow filter.
+        self._left: tuple[int, DocState] | None = None
+        # The state a lazy redo started from: (stack index, DocState). Used once, by the
+        # next rebuild, so a one-step redo still replays just that step.
+        self._here: tuple[int, DocState] | None = None
         self._notify_queued = False
         self._compact_queued = False
+        self._packing = False             # a _compact job is running on the pack thread
+        self._packed.connect(self._on_packed)
         self.name = name
         self._width = width
         self._height = height
@@ -191,6 +215,7 @@ class Document(QObject):
         commands — a cycle Python's GC can't see, so it has to be broken explicitly.
         """
         self._pending = None
+        self._left = self._here = None
         self.undo_stack.clear()
         self._layers = []
         self.preview = None
@@ -304,6 +329,9 @@ class Document(QObject):
 
     def _prepare_push(self, action: "Action"):
         """Called just before a new action runs: decide whether it gets a checkpoint."""
+        # The redo steps are thrown away (and a merge can change the step before), so the
+        # state undo left may no longer be on the stack.
+        self._left = self._here = None
         stack = self.undo_stack
         n = stack.index()            # the action will be stored at this index
         cost, steps = 0.0, 0
@@ -347,35 +375,100 @@ class Document(QObject):
             QTimer.singleShot(400, self, self._compact)
 
     def _compact(self):
-        """Compress checkpoint layers that no longer share pixels with the document."""
+        """Compress checkpoint layers that no longer share pixels with the document.
+
+        The compression runs on the pack thread; `_on_packed` puts the results in place.
+        """
         self._compact_queued = False
-        if self._pending is not None or not self._layers:
+        if self._pending is not None or not self._layers or self._packing:
+            if self._packing:
+                self._queue_compact()     # try again when the running job is done
+            return
+        todo = self._unpacked_checkpoint_images()
+        if not todo:
+            return
+        self._packing = True
+        items = list(todo.items())        # the worker keeps these QImages (and their pixels) alive
+        packed = self._packed
+
+        def work():                       # pack thread
+            global _pack_jobs
+            try:
+                out = {key: _pack(img) for key, img in items}
+                try:
+                    packed.emit(out)      # delivered on the UI thread
+                except RuntimeError:      # the document was deleted meanwhile
+                    pass
+            finally:
+                with _pack_lock:
+                    _pack_jobs -= 1
+
+        global _pack_jobs
+        with _pack_lock:
+            _pack_jobs += 1
+        _pack_pool.submit(work)
+
+    def _unpacked_checkpoint_images(self) -> dict[int, QImage]:
+        """cacheKey -> image, for checkpoint layers not shared with the current layers."""
+        current = {l.image.cacheKey() for l in self._layers}
+        todo: dict[int, QImage] = {}
+        stack = self.undo_stack
+        for k in range(stack.count()):
+            cp = stack.command(k).checkpoint
+            if cp is None:
+                continue
+            for layer in cp.layers:
+                img = layer.image
+                if not img.isNull() and img.cacheKey() not in current:
+                    todo.setdefault(img.cacheKey(), img)
+        return todo
+
+    def _on_packed(self, packed: dict[int, tuple]):
+        """Swap in the compressed copies made by `_compact`. Things may have changed
+        while it ran (undo, new steps, a dropped checkpoint), so each layer is checked
+        again: only images that are still unshared get replaced."""
+        self._packing = False
+        if self.disposed:
+            return
+        if self._pending is not None:
+            self._queue_compact()         # the current layers aren't known yet; redo it later
             return
         current = {l.image.cacheKey() for l in self._layers}
-        done: dict[int, tuple] = {}
         stack = self.undo_stack
         for k in range(stack.count()):
             cp = stack.command(k).checkpoint
             if cp is None:
                 continue
             for i, layer in enumerate(cp.layers):
-                img = layer.image
-                if img.isNull() or img.cacheKey() in current:
-                    continue
-                key = img.cacheKey()
-                if key not in done:
-                    done[key] = _pack(img)
-                cp.packed[i] = done[key]
-                layer.image = QImage()
+                key = layer.image.cacheKey()
+                if not layer.image.isNull() and key in packed and key not in current:
+                    cp.packed[i] = packed[key]
+                    layer.image = QImage()
+        if self._unpacked_checkpoint_images():
+            self._queue_compact()         # new ones came while this job ran
 
     def history_memory(self) -> int:
         """Bytes of pixel data held only by the undo history (checkpoints + pasted images)."""
         stack = self.undo_stack
-        return self._checkpoint_bytes([stack.command(k) for k in range(stack.count())])
+        total = self._checkpoint_bytes([stack.command(k) for k in range(stack.count())])
+        if self._left is not None:
+            current = {l.image.cacheKey() for l in self._layers}
+            total += sum(l.image.sizeInBytes() for l in self._left[1].layers
+                         if l.image.cacheKey() not in current)
+        return total
 
-    def _go_lazy(self, target: int):
+    def _go_lazy(self, target: int, redo: bool = False):
         """Undo/redo to stack index `target` without doing the work yet."""
         if self._pending is None:
+            if redo:
+                self._here = (target - 1, self.snapshot())   # free: shares the layers
+            else:
+                # Undo, from the state right after the undone step (target + 1). Keep that
+                # state for a later redo: it is free (layers share pixels) until the
+                # document changes, then it costs only the layers that differ. One state
+                # is kept, so this helps "undo, look, redo"; an older one is dropped.
+                self._left = (target + 1, self.snapshot())
+                self._here = None
             sel = QRect(self._selection) if self._selection else None
             self._keep = (self._active, sel, len(self._layers), (self._width, self._height))
         self._pending = target
@@ -388,7 +481,13 @@ class Document(QObject):
         k = min(target, stack.count() - 1)
         while k > 0 and stack.command(k).checkpoint is None:
             k -= 1
-        self.restore(stack.command(k).checkpoint)
+        start = stack.command(k).checkpoint
+        # Start from the kept state closest to the target: less to replay.
+        for idx, state in [kept for kept in (self._left, self._here) if kept is not None]:
+            if k <= idx <= target:
+                k, start = idx, state
+        self._here = None
+        self.restore(start)
         for j in range(k, target):
             stack.command(j).apply()
         # Keep the user's active layer and selection unless the layers / size changed.
@@ -787,6 +886,10 @@ class Action(QUndoCommand):
             doc._queue_compact()
         elif doc._pending is not None:           # still rebuilding lazily: just move the target
             doc._go_lazy(self.pos + 1)
+        elif doc._left is not None and doc._left[0] > self.pos:
+            # Undo kept a state at or past this step. Redo lazily, so a jump of several
+            # steps (the History list) lands on it instead of replaying every step.
+            doc._go_lazy(self.pos + 1, redo=True)
         else:
             self.apply()
             doc._queue_notify()

@@ -1,6 +1,9 @@
 """Image processing helpers built on Pillow + numpy, working on QImages."""
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 from PySide6.QtGui import QImage
@@ -23,9 +26,56 @@ def pil_to_qimage(pim: Image.Image) -> QImage:
     return q.convertToFormat(WORK_FORMAT)  # convertToFormat detaches from `data`
 
 
-def _split_alpha(pim: Image.Image):
+def _split_alpha(pim: Image.Image, fill: bool = True):
+    """Split into RGB and alpha. With `fill`, fully transparent pixels get the color of
+    the nearest visible pixel (see `_fill_clear`). `_rgb_float` passes False: it runs
+    pixel by pixel, so neighbours don't matter and the fill would only cost time."""
     rgba = pim.convert("RGBA")
-    return rgba.convert("RGB"), rgba.getchannel("A")
+    rgb, a = rgba.convert("RGB"), rgba.getchannel("A")
+    if fill:
+        rgb = _fill_clear(rgb, a)
+    return rgb, a
+
+
+def _fill_clear(rgb: Image.Image, a: Image.Image) -> Image.Image:
+    """Give fully transparent pixels the color of the nearest visible pixel.
+
+    Layers are premultiplied QImages, so a fully transparent pixel has no color: it
+    arrives here as black. Effects that look at neighbours (blurs, edges, strokes) would
+    pull that black into the shape's edge (dark fringe) or see a hard edge at the
+    outline (bright line in Neon Glow, Pencil Sketch). Spreading the edge colors outwards
+    first makes the edge look like the inside. Alpha is put back afterwards, so the
+    filled pixels stay invisible. Images without transparent pixels are returned as-is.
+
+    The colors come from pixels with alpha >= 128 (or the strongest alpha there is):
+    pixels that are almost transparent have very coarse colors after un-premultiplying
+    (alpha 1 allows only 0 or 255), and would otherwise spread noise.
+    """
+    av = np.asarray(a)
+    clear = av == 0
+    top = int(av.max())
+    if top == 0 or not clear.any():
+        return rgb
+    cv2 = _cv()
+    src = av >= min(128, top)
+    # The nearest source pixel of a transparent pixel is always on the source area's
+    # rim, so only rim pixels are labelled: far fewer labels, a much smaller table.
+    rim = src & (cv2.erode(src.view(np.uint8), np.ones((3, 3), np.uint8),
+                           borderType=cv2.BORDER_REPLICATE) == 0)
+    # Labels: each rim pixel gets its own number (1, 2, … in reading order); every other
+    # pixel gets the number of its nearest rim pixel.
+    _, labels = cv2.distanceTransformWithLabels((~rim).view(np.uint8), cv2.DIST_L2, 5,
+                                                labelType=cv2.DIST_LABEL_PIXEL)
+    # Work on RGBA seen as one uint32 per pixel: one table lookup per pixel, not three.
+    rgba = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2RGBA)
+    px = rgba.view(np.uint32)[..., 0]
+    lut = np.zeros(int(rim.sum()) + 1, np.uint32)
+    lut[labels[rim]] = px[rim]
+
+    def strip(y0, y1):
+        np.copyto(px[y0:y1], np.take(lut, labels[y0:y1]), where=clear[y0:y1])
+    _in_strips(px.shape[0], strip)
+    return Image.fromarray(cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB), "RGB")
 
 
 def _rgb_only(fn):
@@ -161,7 +211,7 @@ _STRIP = 256
 def _rgb_float(fn):
     """Wrap fn(rgb: float32 array H×W×3 in 0..1) -> array; result is clipped and rounded."""
     def run(pim):
-        rgb, a = _split_alpha(pim)
+        rgb, a = _split_alpha(pim, fill=False)
         src = np.asarray(rgb)
         out = np.empty_like(src)
         for y in range(0, src.shape[0], _STRIP):
@@ -321,6 +371,45 @@ def _premultiplied(fn):
     return run
 
 
+STRIP_ROWS = 128   # height of the strips _in_strips works on
+
+
+def _in_strips(h: int, fn):
+    """Call fn(y0, y1) for every strip of STRIP_ROWS rows of an image `h` rows high, on
+    several threads at once.
+
+    For slow OpenCV work on big images: OpenCV lets go of Python's lock, so the strips
+    really run in parallel, and a strip's buffers fit in the CPU cache. The strips are
+    always the same size, so the result never depends on how many CPUs there are (the
+    history replay needs exactly the same pixels every time).
+    """
+    starts = range(0, h, STRIP_ROWS)
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        list(pool.map(lambda y0: fn(y0, min(h, y0 + STRIP_ROWS)), starts))
+
+
+def _filter2d_strips(src: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """cv2.filter2D(src, -1, k, borderType=BORDER_REPLICATE) for a square, odd-sized
+    kernel, done in strips (see _in_strips). Each strip gets the rows above and below it
+    that the kernel reaches; at the image's top and bottom those repeat the edge row,
+    like BORDER_REPLICATE."""
+    cv2 = _cv()
+    h = src.shape[0]
+    r = k.shape[0] // 2
+    out = np.empty_like(src)
+
+    def part(y0, y1):
+        p0, p1 = max(0, y0 - r), min(h, y1 + r)
+        piece = src[p0:p1]
+        top, bottom = r - (y0 - p0), r - (p1 - y1)
+        if top or bottom:
+            piece = cv2.copyMakeBorder(piece, top, bottom, 0, 0, cv2.BORDER_REPLICATE)
+        res = cv2.filter2D(piece, -1, k, borderType=cv2.BORDER_REPLICATE)
+        out[y0:y1] = res[r:r + (y1 - y0)]
+    _in_strips(h, part)
+    return out
+
+
 def _convolve(kernel):
     """Premultiplied convolution with a float kernel that sums to 1 (OpenCV switches to
     an FFT for big kernels by itself). Pixels past the edge repeat the edge pixel."""
@@ -372,16 +461,22 @@ def lens_blur(pim, radius=10, highlights=40):
     k = (k / k.sum()).astype(np.float32)
     g = 1 + 2 * highlights / 100                          # 1 = plain; up to 3 = strong bloom
 
+    # 0..255 -> (v/255)**g as a table: much faster than raising every pixel to a power.
+    curve = ((np.arange(256, dtype=np.float32) / 255) ** g).astype(np.float32)
+    plain = np.arange(256, dtype=np.float32) / 255
+
     def fn(a):
         cv2 = _cv()
-        f = (a.astype(np.float32) / 255) ** g             # premultiplied, so alpha is blurred too
-        out = cv2.filter2D(f, -1, k, borderType=cv2.BORDER_REPLICATE)
-        out = np.clip(out, 0, 1) ** (1 / g)
-        # The alpha channel must stay a plain blur (not gamma-curved), and color can't
-        # exceed alpha in premultiplied form.
-        alpha = cv2.filter2D(a[..., 3].astype(np.float32) / 255, -1, k, borderType=cv2.BORDER_REPLICATE)
-        out[..., 3] = np.clip(alpha, 0, 1)
-        out[..., :3] = np.minimum(out[..., :3], out[..., 3:4])
+        # Color is curved by g (premultiplied, so it fades with alpha); the alpha channel
+        # must stay a plain blur, so it goes through the same blur without the curve.
+        f = np.empty(a.shape, np.float32)
+        f[..., :3] = curve[a[..., :3]]
+        f[..., 3] = plain[a[..., 3]]
+        out = _filter2d_strips(f, k)
+        np.clip(out, 0, 1, out=out)
+        rgb = cv2.pow(np.ascontiguousarray(out[..., :3]), 1 / g)
+        # Color can't exceed alpha in premultiplied form.
+        out[..., :3] = np.minimum(rgb, out[..., 3:4])
         return (out * 255 + 0.5).astype(np.uint8)
     return _premultiplied(fn)(pim)
 
@@ -402,15 +497,30 @@ def radial_blur(pim, kind="Zoom", amount=20, center_x=50, center_y=50):
         far = max(np.hypot(x - cx, y - cy) for x in (0, w - 1) for y in (0, h - 1))
         move = far * amount / 100 if kind == "Zoom" else far * np.radians(amount)
         n = int(np.clip(move / 1.5, 2, 96))
-        acc = np.zeros(a.shape, np.float32)
+        mats = []
         for i in range(n):
             t = i / (n - 1)
             if kind == "Zoom":
-                m = cv2.getRotationMatrix2D((cx, cy), 0, 1 + amount / 100 * t)
+                mats.append(cv2.getRotationMatrix2D((cx, cy), 0, 1 + amount / 100 * t))
             else:
-                m = cv2.getRotationMatrix2D((cx, cy), amount * (t - 0.5), 1)
-            acc += cv2.warpAffine(a, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        return (acc / n + 0.5).astype(np.uint8)
+                mats.append(cv2.getRotationMatrix2D((cx, cy), amount * (t - 0.5), 1))
+        # warpAffine maps output pixels back to the source with the inverse matrix; with
+        # that one, a strip starting at row y0 is just a shift of its last column.
+        invs = [cv2.invertAffineTransform(m) for m in mats]
+        out = np.empty_like(a)
+
+        def part(y0, y1):
+            # The average of the n moved copies, for rows y0..y1. Summed as integers
+            # (exact: at most 96 × 255 fits in uint16), rounded half up.
+            acc = np.zeros((y1 - y0, w, 4), np.uint16)
+            for inv in invs:
+                ms = inv.copy()
+                ms[:, 2] += inv[:, 1] * y0    # output row 0 of the strip is image row y0
+                cv2.add(acc, cv2.warpAffine(a, ms, (w, y1 - y0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                            borderMode=cv2.BORDER_REPLICATE), dst=acc, dtype=cv2.CV_16U)
+            out[y0:y1] = (2 * acc.astype(np.uint32) + n) // (2 * n)
+        _in_strips(h, part)
+        return out
     return _premultiplied(fn)(pim)
 
 

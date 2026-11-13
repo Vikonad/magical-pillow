@@ -260,7 +260,10 @@ document rebuilds the earlier state instead:
 - Once a layer is changed after a checkpoint, the checkpoint is the only thing still
   holding the old pixels. `Document._compact()` runs shortly after each edit and
   **compresses** those with zlib (a 4K drawing layer: 32 MB → about 1 MB). They are
-  decompressed only when a rebuild needs them.
+  decompressed only when a rebuild needs them. The compression runs on a worker thread
+  (`_pack_pool`; zlib lets go of the GIL), because on a 6000×4000 photo layer it takes
+  ~0.6 s. `_on_packed` puts the results in on the UI thread, but only for images that are
+  still unshared, since undo or new steps may have happened meanwhile.
 - Total checkpoint memory is capped by `CHECKPOINT_BUDGET` (256 MB); past that the oldest
   checkpoints (except the first) are dropped. That only makes undo slower, never wrong.
   `Document.history_memory()` reports how much the history holds.
@@ -272,6 +275,23 @@ Undo doesn't rebuild immediately: it only records the target index in `doc._pend
 `_materialize()` the first time something reads them. So clicking 30 steps back in the
 History list rebuilds once, not 30 times. Views are told about the change once, on the
 next event-loop turn (`_queue_notify`).
+
+### Fast redo: the state undo left
+
+Checkpoints hold the state *before* a step, so without help, redoing a slow filter
+would run it again (5 s for Oil Painting on 6000×4000). Two extra start points fix that:
+
+- `doc._left = (index, DocState)`: when undo starts rebuilding, it keeps the state it is
+  leaving (always `target + 1`). It costs nothing while the layers are shared, and later
+  only the layers that differ. Only one is kept.
+- `doc._here`: when redo goes lazy, the state it starts from. It is used once, so a
+  one-step redo still replays just that step.
+
+`Action.redo()` goes lazy when `_left` lies at or past the step being redone; the rebuild
+then starts from whichever is closest to the target: the checkpoint, `_left` or `_here`.
+So "undo, look, redo" and "jump back in History, jump to the end" take milliseconds.
+Any new step clears both (`_prepare_push`): the redo steps are gone, and a merged step
+(opacity) changes the one before it. `history_memory()` counts `_left` too.
 
 ### Rules for actions
 
@@ -433,6 +453,24 @@ Helpers that keep the alpha channel correct:
   image never needs several full-size float copies at once, and keeps alpha untouched.
   With default settings every adjustment gives back exactly the same pixels.
 
+**Transparent pixels and color-only operations.** A fully transparent pixel in a
+premultiplied QImage has no color, so it reaches Pillow as black. Operations that look at
+neighbours but work on RGB only (`_rgb_only`, `_gray_spatial`, `_binary`, dithering, and
+almost all effects through `_rgb_image` / `_rgb8`) would pull that black into the edge
+of a shape on a transparent layer (dark fringe in Watercolor, Oil Painting…) or see a
+hard edge at the outline (bright line in Neon Glow, Pencil Sketch). So `_split_alpha`
+first gives every fully transparent pixel the color of the **nearest visible pixel**
+(`_fill_clear`), and the original alpha is put back afterwards, so the filled pixels stay
+invisible. How it works: the rim of the area with alpha ≥ 128 is labelled with
+`cv2.distanceTransformWithLabels`, which also tells every other pixel which rim pixel is
+nearest; a table lookup (on threads, `_in_strips`) copies the colors. Pixels with low
+alpha are not used as sources: un-premultiplied, their colors are very coarse.
+Images without fully transparent pixels skip all of this (results unchanged);
+on a 6000×4000 cut-out it costs about 0.5 s. `_rgb_float` passes `fill=False`: it works
+pixel by pixel, so neighbours don't matter. Effects that compute a statistic over the
+whole image (Thermal Camera's contrast stretch, Auto Contrast, Equalize) now count the
+filled colors instead of black; ideally they would ignore transparent pixels.
+
 Some notes on the Basic Adjustments:
 
 - Brightness, Contrast and Saturation are -100..100 % (Contrast pivots on middle gray,
@@ -459,11 +497,21 @@ Notes on the Blurs (OpenCV, imported on first use by `_cv()` so start-up stays f
 - Motion Blur and Lens Blur draw their kernel (a line / a filled circle) 4× larger with
   anti-aliasing and shrink it, so short lines and small discs are smooth.
 - Lens Blur's "Highlights" blurs a gamma-brightened copy (power up to 3) and brings it
-  back, so bright spots spread into bright discs (bokeh). Alpha is blurred separately
-  without the curve, and color is clamped to alpha (premultiplied rule).
+  back, so bright spots spread into bright discs (bokeh). Alpha goes through the same
+  blur without the curve, and color is clamped to alpha (premultiplied rule). The curve
+  is a 256-entry table (much faster than a power per pixel).
 - Radial Blur averages copies of the area that are zoomed (Zoom) or rotated (Spin)
   around the center, `cv2.warpAffine` each. The number of copies follows how far the
-  farthest corner moves (about one per 1.5 px, 2–96).
+  farthest corner moves (about one per 1.5 px, 2–96). The copies are summed as `uint16`
+  integers (exact) and rounded half up.
+- **`_in_strips(h, fn)`** runs `fn(y0, y1)` for strips of `STRIP_ROWS` (128) rows on up
+  to 8 threads. OpenCV lets go of the GIL, so the strips really run at the same time, and
+  a strip's buffers stay in the CPU cache. The strip size is fixed, so the result never
+  depends on the number of CPUs (replay needs identical pixels). Lens Blur
+  (`_filter2d_strips`: each strip also gets the rows the kernel reaches), Radial Blur
+  (each strip warps only its own rows: with `WARP_INVERSE_MAP`, starting at row y0 just
+  shifts the matrix) and Page Curl use it. On 6000×4000: Lens 3.0 → 1.6 s, Radial
+  6.1 → 1.6 s.
 
 Notes on the Sharpening filters:
 
@@ -660,8 +708,12 @@ Notes on the Distortion group:
 - Page Curl rolls the paper past an axis onto a cylinder: paper at distance s shows at
   u = R sin(s/R), then lies flat upside down (u = πR − s). Four layers (flat page,
   front of roll, back of roll, flap) composited with "over"; the back is paper color
-  with a faint see-through gray, and the flap shadows the page. ~2.5 s on 12 MP (four
-  full-size remaps), the slowest of the group; the rest are 0.1–0.6 s.
+  with a faint see-through gray, and the flap shadows the page. Only the box the roll,
+  the flap and its shadow can reach is computed (everything else comes out unchanged),
+  in strips (`_in_strips`); the shadow is blurred with `_soft_blur` (a smaller copy),
+  since its blur is huge on big images (σ = 400 px on 6000×4000). Three passes: the
+  flap's alpha, the shadow blur over the whole box, then the picture. On 6000×4000:
+  default 9.1 → 1.9 s, amount 60 / roll 20 % 24.5 → 2.3 s.
 - Glitch / Datamosh use the seed: shifted slices, channel swaps, red/blue split, scan
   lines; or blocks copied along per-row motion vectors from the result so far (smears).
 
@@ -797,8 +849,9 @@ result is always the filter applied to the pixels it lands on.
 **Previews** (`tool_panels._LayerPreview`) work the same way: each request gets a number;
 a result is shown only if it's the newest request and the layer didn't change meanwhile.
 
-**Still on the UI thread:** undo/redo replay (redoing a slow filter re-runs it), the fill
-tool, transformations, opening/saving files.
+**Still on the UI thread:** undo/redo replay (a rebuild re-runs the steps after the
+nearest kept state, see "Fast redo"), the fill tool, transformations, and opening/saving
+files (which wait for their PNG threads; a wait cursor shows while saving).
 
 `flood_fill` is a numpy scanline fill (contiguous region, per-channel tolerance), used by
 the Fill tool.
@@ -812,7 +865,7 @@ the Fill tool.
 ```
 ┌ menu bar ─────────────────────────────────────────────────────────────────┐
 ├ left dock ──────┬ central: QStackedWidget ─────────────┬ right dock ───────┤
-│ [Tools][AI]     │  page 0: "No project is open"        │ [Layers][Branches]│
+│ [Tools]         │  page 0: "No project is open"        │ [Layers][Branches]│
 │ category buttons│  page 1: QTabWidget of ProjectViews  │ [History]         │
 │                 │  (each a QStackedWidget of one       │ [Analysis]        │
 │                 │   CanvasView per branch)             │                   │
@@ -902,7 +955,6 @@ close them. **Everything starts closed** (including the Text dock).
 | `DrawingPanel` | tool buttons + pen/shape/fill settings; two-way synced with `ToolState` |
 | `FiltersPanel` / `EffectsPanel` | `_OpListPanel`, generated from `imageops.FILTERS` / `EFFECTS` and their groups. A fixed settings area on top, a scrolling list of grouped, same-size buttons below. Clicking a button only *selects* the operation: its name, `ParamSliders`, a Preview check box, Reset (back to the defaults) and Apply appear on top (the menu does the same through `select(name)`). A name can have several buttons (`buttons[name]` is a list). The settings pages sit in a `QStackedWidget`; only the shown page gets a non-`Ignored` size policy, otherwise the stack would stay as tall as Color Balance's nine sliders. Preview: debounced (150 ms), computed in the background by `_LayerPreview`, shown with `doc.set_preview`, recomputed when the undo stack index, active layer or selection changes; cleared when the panel hides or the branch changes. The Filters and Effects panels share `doc.preview`, so `_LayerPreview.clear()` only clears a preview it made. Random effects keep one seed per operation until Apply, so the preview and the result match exactly |
 | `TransformPanel`, `UtilityPanel` | just buttons wired to existing `QAction`s (`_action_button`), one per row so they fit the dock width |
-| `PlaceholderPanel` | Animations and AI (not implemented yet) |
 
 `_Panel` is the shared base: a scroll area with the big bold title.
 
@@ -965,7 +1017,12 @@ preview.png          256-px thumbnail of the current branch, flattened
 
 A layer that is still identical in several branches (same `QImage.cacheKey()`) is written
 once and referenced by each; loading shares it again, so it stays one copy in memory.
-`Project.save()` / `Project.load()` handle it; `load()` also reads version 1 files (no
+`Project.save()` / `Project.load()` handle it. PNG encoding/decoding is the slow part,
+so it runs on up to 8 threads (`_pool()`): Qt's encoder lets go of the GIL, Qt's
+*decoder* doesn't, so `_png_image` decodes with `cv2.imdecode` (same pixels; falls back to
+Qt for anything that isn't 8-bit RGBA). Layers are written with PNG quality 80 (zlib's
+fastest level: ~3× faster than Qt's default, files ~20 % bigger). A 6000×4000 project
+with 11 layers: save 35 s → 2.6 s, load 4.4 s → 1.1 s. `load()` also reads version 1 files (no
 `"branches"`: one image, which becomes the branch "main") and version 2 files (no
 `canvas_color`, `x`, `y`: transparent canvas, layers at 0, 0). Before version 3 the bottom
 layer was a pixel layer named "canvas"; loading renames it "background" so it isn't
@@ -997,7 +1054,9 @@ Rules this codebase follows:
 3. When something holds a document, it must let go on `document_changed` — see how
    `LayersPanel.set_document` / `AnalysisPanel.set_document` disconnect from the old one.
 4. `close_tab` (and deleting a branch) → `canvas.dispose()` + `doc.dispose()` + `deleteLater()`, then
-   `release_memory()` runs `gc.collect()` and glibc's `malloc_trim(0)` so the freed pages
+   `release_memory()` (through `MainWindow._release_memory_soon()`, which waits until no
+   filter job and no checkpoint compression is running: a job frees its big buffers when
+   it ends, and a trim before that keeps them) runs `gc.collect()` and glibc's `malloc_trim(0)` so the freed pages
    actually go back to the OS (otherwise the process keeps them for reuse and the system
    monitor still shows them).
 

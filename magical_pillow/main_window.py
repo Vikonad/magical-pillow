@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, Q
                                QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
-from . import effects, imageops, jobs
+from . import document, effects, imageops, jobs
 from .canvas import CanvasView
 from .dialogs import CanvasDialog, NewProjectDialog
 from .document import Document, Layer, new_image
@@ -25,8 +25,7 @@ from .panels.branches_panel import BranchesPanel
 from .panels.info_panels import AnalysisPanel
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
-from .panels.tool_panels import (DrawingPanel, EffectsPanel, FiltersPanel,
-                                 PlaceholderPanel, TransformPanel, UtilityPanel)
+from .panels.tool_panels import DrawingPanel, EffectsPanel, FiltersPanel, TransformPanel, UtilityPanel
 from .project import FIRST_BRANCH, PROJECT_EXT, Project
 from .tools import TOOL_PANEL, TOOLS, ToolState
 
@@ -130,6 +129,7 @@ class MainWindow(QMainWindow):
         self.preview_lane = jobs.Lane("preview", latest_only=True, parent=self)
         self.apply_lane.busy_changed.connect(self._lanes_busy_changed)
         self.preview_lane.busy_changed.connect(self._lanes_busy_changed)
+        self._release_pending = False             # see _release_memory_soon
         self.project: Project | None = None
         self.doc: Document | None = None         # the current branch of the current project
         self.canvas: CanvasView | None = None
@@ -285,14 +285,16 @@ class MainWindow(QMainWindow):
         self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
 
-        # ---- left: Tools / AI
+        # ---- left: Tools
         tools_page = QWidget()
         tl = QVBoxLayout(tools_page)
         tl.setContentsMargins(4, 4, 4, 4)
         grid = QGridLayout()
         grid.setSpacing(4)
         layout = [("Drawing", 0, 0, 1), ("Text", 0, 1, 1), ("Filters", 1, 0, 1), ("Effects", 1, 1, 1),
-                  ("Utility", 2, 0, 2), ("Animations", 3, 0, 2), ("Transformations", 4, 0, 2)]
+                  ("Utility", 2, 0, 2), ("Transformations", 3, 0, 2)]
+        # Animations and AI tools aren't built yet; they get a button / tab when they work
+        # (empty panels just look broken).
         # The buttons are toggles: checked means "this panel's tab is open". Clicking a
         # checked button closes the tab again; the tabs themselves have no close button.
         self.panel_buttons: dict[str, QPushButton] = {}
@@ -313,9 +315,6 @@ class MainWindow(QMainWindow):
 
         left_tabs = QTabWidget()
         left_tabs.addTab(tools_page, "Tools")
-        left_tabs.addTab(PlaceholderPanel(
-            "AI", "AI-assisted tools (background removal, upscaling, generative fill…) "
-                  "are not implemented yet.", self), "AI")
         left_tabs.setMinimumWidth(250)
         self.left_dock = self._dock("Tools", left_tabs, Qt.DockWidgetArea.LeftDockWidgetArea)
 
@@ -468,10 +467,7 @@ class MainWindow(QMainWindow):
             return
         panel = self.panels.get(name)
         if panel is None:
-            if name == "Animations":
-                panel = PlaceholderPanel("Animations", "Frame-based animation is not implemented yet.", self)
-            else:
-                panel = self.PANEL_FACTORIES[name](self)
+            panel = self.PANEL_FACTORIES[name](self)
             self.panels[name] = panel
         if self.panel_tabs.indexOf(panel) == -1:
             # Insert after the open tabs whose buttons come before this one.
@@ -650,7 +646,7 @@ class MainWindow(QMainWindow):
         view = self._view_of(project)
         doc = project.remove_branch(index)
         self._discard(doc, view.drop(doc))
-        QTimer.singleShot(250, release_memory)
+        self._release_memory_soon()
 
     def _discard(self, doc: Document, canvas: CanvasView | None):
         """Free a branch (and its canvas) that is no longer shown anywhere."""
@@ -699,7 +695,7 @@ class MainWindow(QMainWindow):
         view.deleteLater()
         project.deleteLater()
         # Run after Qt has processed the deferred deletions above.
-        QTimer.singleShot(250, release_memory)
+        self._release_memory_soon()
         return True
 
     def closeEvent(self, e):
@@ -762,11 +758,15 @@ class MainWindow(QMainWindow):
         return self._save_to(path)
 
     def _save_to(self, path: Path) -> bool:
+        self.statusBar().showMessage(f"Saving {path.name}…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)   # big projects take a second or two
         try:
             self.project.save(path)
         except Exception as exc:
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, APP_TITLE, f"Could not save:\n\n{exc}")
             return False
+        QApplication.restoreOverrideCursor()
         self.statusBar().showMessage(f"Saved {path}", 4000)
         return True
 
@@ -935,7 +935,30 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Applying {name}…")
 
     def _lanes_busy_changed(self, *_):
-        self.busy_bar.setVisible(self.apply_lane.busy or self.preview_lane.busy)
+        busy = self.apply_lane.busy or self.preview_lane.busy
+        self.busy_bar.setVisible(busy)
+        if not busy and self._release_pending:
+            self._release_memory_soon()
+
+    def _release_memory_soon(self):
+        """Give freed memory back to the OS after a tab or branch is closed.
+
+        Runs a moment later, after Qt has processed the deferred deletions. If a filter
+        is still running in the background, it waits until the job is done: the job frees
+        its big temporary images when it finishes, and a trim before that would leave
+        hundreds of MB that the process no longer uses but still holds.
+        """
+        self._release_pending = True
+        QTimer.singleShot(250, self._release_memory_now)
+
+    def _release_memory_now(self):
+        if not self._release_pending or self.apply_lane.busy or self.preview_lane.busy:
+            return   # nothing to do, or _lanes_busy_changed calls us again when idle
+        if document.packing():
+            QTimer.singleShot(250, self._release_memory_now)   # checkpoint compression still running
+            return
+        self._release_pending = False
+        release_memory()
 
     def _menu_filter(self, name, fn, specs):
         """Filters without settings run straight away; the others open their panel with
