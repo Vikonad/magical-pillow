@@ -1,10 +1,67 @@
 """Small reusable widgets."""
 from __future__ import annotations
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-                               QPushButton, QSizePolicy, QSlider, QSpinBox, QWidget)
+                               QPushButton, QSizePolicy, QSlider, QSpinBox, QTabBar, QWidget)
+
+
+class FitTabBar(QTabBar):
+    """A tab bar that always fits its width, without scroll arrows.
+
+    With 4+ panels open the left dock's tab bar was wider than the dock, so Qt scrolled
+    it and showed parts of names ("rs" for "Filters"). Here, when the tabs don't fit,
+    the current tab keeps its full name and the other tabs share the rest of the width
+    equally, their names cut short with "…" (the full name is in the tooltip).
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setUsesScrollButtons(False)
+        self.setElideMode(Qt.TextElideMode.ElideRight)
+        self.setExpanding(False)
+        # The widths depend on which tab is current, so lay out again when it changes.
+        self.currentChanged.connect(self._relayout)
+
+    def _available(self) -> int:
+        # The tab widget around us decides our width; ask it, not ourselves, because
+        # our own width comes from these size hints.
+        parent = self.parentWidget()
+        return parent.width() if parent is not None else self.width()
+
+    def _smallest(self, index: int, natural: int) -> int:
+        """Narrowest width that still shows the first letter and "…" of the tab's name."""
+        fm = self.fontMetrics()
+        text = self.tabText(index)
+        padding = natural - fm.horizontalAdvance(text)
+        return padding + fm.horizontalAdvance(text[:1] + "…") + 2
+
+    def tabSizeHint(self, index: int) -> QSize:
+        hint = super().tabSizeHint(index)
+        n = self.count()
+        if n < 2:
+            return hint
+        natural = [super(FitTabBar, self).tabSizeHint(i).width() for i in range(n)]
+        avail = self._available()
+        if sum(natural) <= avail:
+            return hint
+        cur = max(0, self.currentIndex())
+        # The other tabs share what the current tab leaves; each keeps at least its first
+        # letter. If that isn't enough room, the current tab gives up some of its width.
+        share = (avail - natural[cur]) // (n - 1)
+        widths = {i: max(self._smallest(i, natural[i]), min(natural[i], share)) for i in range(n) if i != cur}
+        if index != cur:
+            return QSize(widths[index], hint.height())
+        # The current tab takes the rest, so the row fills the width exactly.
+        return QSize(max(self._smallest(cur, natural[cur]), avail - sum(widths.values())), hint.height())
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        hint = super().minimumTabSizeHint(index)
+        return QSize(self._smallest(index, super().tabSizeHint(index).width()), hint.height())
+
+    def _relayout(self, *_):
+        # setElideMode() makes QTabBar throw away its cached layout and ask tabSizeHint again.
+        self.setElideMode(self.elideMode())
 
 
 class ColorButton(QPushButton):

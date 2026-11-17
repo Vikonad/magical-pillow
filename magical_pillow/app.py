@@ -7,7 +7,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from . import jobs
+from . import crashlog, jobs, recovery
+from .dialogs import RecoveryDialog
 from .main_window import MainWindow
 
 
@@ -87,16 +88,30 @@ def main(argv=None) -> int:
     app.setOrganizationName("Vikonad")
     app.setDesktopFileName("magical-pillow")
     app.setWindowIcon(make_icon())
+    # After the names above: the log folder is under the app's data folder.
+    crashlog.install(app)
+
+    # Autosave: this run's recovery folder, deleted again when the app quits normally.
+    try:
+        session = recovery.Session()
+        app.aboutToQuit.connect(session.close)
+    except Exception as exc:   # e.g. the data folder isn't writable: run without autosave
+        print(f"Autosave is off: {exc}", file=sys.stderr)
+        session = None
 
     state = {"win": None}
 
     def get_window() -> MainWindow:
         if state["win"] is None:
             state["win"] = MainWindow()
+            if session is not None:
+                state["win"].start_autosave(session)
         return state["win"]
 
+    restored = _offer_recovery(session, get_window)
+
     files = [a for a in argv[1:] if not a.startswith("-")]
-    if files:
+    if files or restored:
         win = get_window()
         for f in files:
             win.open_path(f)
@@ -118,3 +133,27 @@ def main(argv=None) -> int:
     welcome = WelcomeWindow(open_editor)
     welcome.show()
     return app.exec()
+
+
+def _offer_recovery(session, get_window) -> bool:
+    """If an earlier run crashed and left autosaved projects, ask what to do with them.
+    Returns True if any project was restored (then the editor opens straight away)."""
+    try:
+        orphans = recovery.Orphans(own=session.folder if session else None)
+    except Exception as exc:
+        print(f"Could not look for autosaved projects: {exc}", file=sys.stderr)
+        return False
+    if not orphans.entries:
+        orphans.release()
+        return False
+    dlg = RecoveryDialog(orphans.entries)
+    dlg.exec()
+    restored = False
+    if dlg.choice == "restore":
+        get_window().restore(orphans, dlg.chosen())
+        restored = get_window().tabs.count() > 0
+    elif dlg.choice == "discard":
+        for e in list(orphans.entries):
+            orphans.forget(e)
+    orphans.release()   # whatever is left ("Later", or not checked) is offered next time
+    return restored

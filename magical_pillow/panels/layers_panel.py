@@ -1,7 +1,7 @@
 """Right-side Layers tab."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QPushButton, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
@@ -16,19 +16,27 @@ VISIBLE_ROLE = Qt.ItemDataRole.UserRole + 1   # True/False for layers, None for 
 
 
 def _thumbnail(img: QImage) -> QIcon:
-    pm = QPixmap(THUMB)
+    """A THUMB-sized picture of `img` on a checkerboard, made at the screen's pixel ratio
+    so it stays sharp on HiDPI screens (a 1× pixmap would be stretched and blurry)."""
+    dpr = QApplication.instance().devicePixelRatio() if QApplication.instance() else 1.0
+    pm = QPixmap(round(THUMB.width() * dpr), round(THUMB.height() * dpr))
+    pm.setDevicePixelRatio(dpr)          # from here on, draw in logical pixels
     pm.fill(QColor(0, 0, 0, 0))
-    scaled = img.scaled(THUMB, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    x = (THUMB.width() - scaled.width()) // 2
-    y = (THUMB.height() - scaled.height()) // 2
+    # Scale straight to device pixels, then work out its logical size and position.
+    scaled = img.scaled(pm.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    sw, sh = scaled.width() / dpr, scaled.height() / dpr
+    x, y = (THUMB.width() - sw) / 2, (THUMB.height() - sh) / 2
     p = QPainter(pm)
     # checkerboard behind transparent areas
     s = 5
-    for yy in range(0, scaled.height(), s):
-        for xx in range(0, scaled.width(), s):
+    for yy in range(0, int(sh + 0.999), s):
+        for xx in range(0, int(sw + 0.999), s):
             c = QColor(205, 205, 205) if (xx // s + yy // s) % 2 else QColor(160, 160, 160)
-            p.fillRect(x + xx, y + yy, min(s, scaled.width() - xx), min(s, scaled.height() - yy), c)
-    p.drawImage(x, y, scaled)
+            p.fillRect(QRectF(x + xx, y + yy, min(s, sw - xx), min(s, sh - yy)), c)
+    p.drawImage(QRectF(x, y, sw, sh), scaled)
+    # A thin mid-grey frame, so a white canvas still shows on a white (light theme) list.
+    p.setPen(QPen(QColor(128, 128, 128, 150), 1 / dpr))   # one device pixel wide
+    p.drawRect(QRectF(x, y, sw, sh).adjusted(0.5 / dpr, 0.5 / dpr, -0.5 / dpr, -0.5 / dpr))
     p.end()
     return QIcon(pm)
 
@@ -49,33 +57,40 @@ def _layer_thumbnail(doc, index: int) -> QIcon:
     return _thumbnail(img)
 
 
-def _drawn_eye(visible: bool) -> QIcon:
-    """Fallback eye icon for icon themes that don't have one."""
-    size = 64
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    color = QApplication.palette().color(QPalette.ColorRole.Text)
-    p.setPen(QPen(color, 5))
-    eye = QPainterPath(QPointF(6, 32))
-    eye.quadTo(32, 4, 58, 32)
-    eye.quadTo(32, 60, 6, 32)
-    p.drawPath(eye)
-    p.setBrush(color)
-    p.drawEllipse(QPointF(32, 32), 9, 9)
+def _paint_eye(painter: QPainter, rect: QRectF, visible: bool, color: QColor):
+    """Draw the visibility eye into `rect`, in `color`.
+
+    Drawn by hand instead of taken from the icon theme: theme icons don't follow the
+    row's text color, so on the selected (highlighted) row the eye was almost invisible,
+    and outside Linux there is no icon theme at all. A hidden layer gets a fainter eye
+    with a line through it.
+    """
+    s = rect.width() / 64   # the shape is designed on a 64×64 grid
+    x0, y0 = rect.left(), rect.top()
+
+    def P(x, y):
+        return QPointF(x0 + x * s, y0 + y * s)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    c = QColor(color)
     if not visible:
-        p.drawLine(10, 54, 54, 10)
-    p.end()
-    return QIcon(pm)
-
-
-def _eye_icon(visible: bool) -> QIcon:
-    names = ("view-visible", "visibility") if visible else ("view-hidden",)
-    for n in names:
-        if QIcon.hasThemeIcon(n):
-            return QIcon.fromTheme(n)
-    return _drawn_eye(visible)
+        c.setAlphaF(c.alphaF() * 0.55)
+    pen = QPen(c, max(1.2, 5 * s))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    eye = QPainterPath(P(4, 32))
+    eye.quadTo(P(32, 6), P(60, 32))
+    eye.quadTo(P(32, 58), P(4, 32))
+    painter.drawPath(eye)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(c)
+    painter.drawEllipse(P(32, 32), 9 * s, 9 * s)
+    if not visible:
+        painter.setPen(pen)
+        painter.drawLine(P(10, 56), P(54, 8))
+    painter.restore()
 
 
 def _eye_rect(row_rect: QRect) -> QRect:
@@ -87,11 +102,6 @@ class LayerDelegate(QStyledItemDelegate):
 
     Clicks on the eye are handled by LayersPanel's event filter, not here.
     """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.eye_on = _eye_icon(True)
-        self.eye_off = _eye_icon(False)
 
     @staticmethod
     def _thumb_rect(rect: QRect) -> QRect:
@@ -118,12 +128,11 @@ class LayerDelegate(QStyledItemDelegate):
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, bg, painter, widget)
 
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        mode = QIcon.Mode.Selected if selected else QIcon.Mode.Normal
-        eye = _eye_rect(rect)
-        icon_rect = QRect(0, 0, EYE_ICON, EYE_ICON)
-        icon_rect.moveCenter(eye.center())
+        text_color = option.palette.color(QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text)
         if not is_canvas:   # the canvas is always shown: no eye
-            (self.eye_on if visible else self.eye_off).paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
+            icon_rect = QRectF(0, 0, EYE_ICON, EYE_ICON)
+            icon_rect.moveCenter(QRectF(_eye_rect(rect)).center())
+            _paint_eye(painter, icon_rect, visible, text_color)
 
         painter.save()
         if not visible:
@@ -131,8 +140,7 @@ class LayerDelegate(QStyledItemDelegate):
         thumb = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(thumb, QIcon):
             thumb.paint(painter, self._thumb_rect(rect))
-        role = QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
-        painter.setPen(option.palette.color(role))
+        painter.setPen(text_color)
         if is_canvas:
             painter.setPen(option.palette.color(QPalette.ColorRole.PlaceholderText))
         painter.setFont(option.font)

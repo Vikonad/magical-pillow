@@ -66,6 +66,7 @@ main.py                     entry point:  python main.py [files…]
 magical_pillow/
 ├── __main__.py             also lets you run:  python -m magical_pillow
 ├── app.py                  QApplication setup, app icon (drawn in code), WelcomeWindow
+├── theme.py                the look: Fusion style + our light/dark palette, tab close button
 ├── main_window.py          MainWindow (menus, actions, docks, tabs, file/edit/image ops), ProjectView
 ├── project.py              Project: the branches of one file, .mpillow save/load
 ├── document.py             Document, Layer, undo history (actions + checkpoints)
@@ -76,8 +77,10 @@ magical_pillow/
 ├── imageops.py             QImage <-> Pillow conversion, filters, flood fill
 ├── effects.py              effects (oil paint, watercolor, …), built on imageops' helpers
 ├── jobs.py                 background threads/processes for filters and previews
-├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog
-├── widgets.py              ColorButton, ParamSliders (auto-built slider + spin box rows)
+├── recovery.py             autosave copies of changed projects, crash recovery
+├── crashlog.py             unexpected errors: log file + error dialog; hard-crash stack dumps
+├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog, Recover Projects
+├── widgets.py              ColorButton, ParamSliders (auto-built slider + spin box rows), FitTabBar
 └── panels/
     ├── tool_panels.py      left dock panels: Drawing, Filters, Effects,
     │                       Transformations, Utility, placeholders
@@ -264,8 +267,15 @@ document rebuilds the earlier state instead:
   (`_pack_pool`; zlib lets go of the GIL), because on a 6000×4000 photo layer it takes
   ~0.6 s. `_on_packed` puts the results in on the UI thread, but only for images that are
   still unshared, since undo or new steps may have happened meanwhile.
-- Total checkpoint memory is capped by `CHECKPOINT_BUDGET` (256 MB); past that the oldest
-  checkpoints (except the first) are dropped. That only makes undo slower, never wrong.
+- Total checkpoint memory per document is capped by `checkpoint_budget(width, height)`;
+  past that the oldest checkpoints (except the first) are dropped. That only makes undo
+  slower, never wrong. The budget is room for `CHECKPOINT_BUDGET_LAYERS` (12) layers of
+  canvas size, at least 256 MB and at most 1/8 of the computer's RAM
+  (`physical_memory()`); compressed layers count with their compressed size. A fixed
+  256 MB was only ~3 photo checkpoints at 6000×4000, so undoing past them re-ran slow
+  filters (1.4 → 5.6 s per step); now each step back costs ~0.25 s (one decompression).
+  Setting `CHECKPOINT_BUDGET` to a number of bytes overrides it (for a future
+  Preferences dialog).
   `Document.history_memory()` reports how much the history holds.
 
 ### Lazy rebuilding
@@ -468,8 +478,13 @@ alpha are not used as sources: un-premultiplied, their colors are very coarse.
 Images without fully transparent pixels skip all of this (results unchanged);
 on a 6000×4000 cut-out it costs about 0.5 s. `_rgb_float` passes `fill=False`: it works
 pixel by pixel, so neighbours don't matter. Effects that compute a statistic over the
-whole image (Thermal Camera's contrast stretch, Auto Contrast, Equalize) now count the
-filled colors instead of black; ideally they would ignore transparent pixels.
+whole image don't count transparent pixels at all: `_stats_mask(alpha)` marks the
+pixels to measure (alpha ≥ 128, like `_fill_clear`; None when every pixel counts).
+Auto Contrast and Equalize pass it to Pillow as `mask` (through `_with_stats_mask`);
+Thermal Camera and Duotone get it from `_noise_rgb(fn, stats_mask=True)` and hand it to
+`effects._stretch`. So a cut-out gives the same visible pixels however much empty space
+is around it. Opaque images give exactly the same result as before. (`_kmeans_palette`,
+used by a few stylization effects, still samples every pixel.)
 
 Some notes on the Basic Adjustments:
 
@@ -663,8 +678,10 @@ Notes on the Artistic / Painting group:
 - Oil Painting is "oilify": each pixel takes the most common of `levels` brightness
   steps in its brush window, and the mean color of those pixels. Done with OpenCV box
   filters, one per level, in two passes (counts, then colors only where that level
-  won); 16-bit sums up to radius 7. ~1 s on 12 MP. Texture = soft relief from the
-  smoothed result.
+  won); 16-bit sums up to radius 7. The two passes run in strips (`_in_strips`), each
+  computed with `size` extra rows above and below and only its own rows kept, so the
+  result is identical to one pass: 6000×4000 3.5 → 1.1 s. Texture = soft relief from the
+  smoothed result (whole image).
 - Watercolor: washes smoothed at a smaller scale, wobbled with smooth noise
   (`cv2.remap`), lightened, then darkened/lightened by a pigment density
   `C' = C − (C − C²)(d − 1)` (Bousseau et al.) for edge rims, paper granulation and blotches.
@@ -833,9 +850,10 @@ bar shows that something is running).
   region, picking thread or process. The *same* function is stored in the undo step, so
   the replay (which still runs on the UI thread) gives identical pixels.
 - `jobs.Lane`: one worker thread. `submit(work, done, failed)` runs `work()` on the thread
-  and `done(result)` back on the UI thread (a queued Qt signal). `MainWindow` has two:
-  `apply_lane` (jobs in order) and `preview_lane` (latest only: a new preview replaces the
-  one waiting, so dragging a slider doesn't build a backlog).
+  and `done(result)` back on the UI thread (a queued Qt signal). `MainWindow` has three:
+  `apply_lane` (jobs in order), `preview_lane` (latest only: a new preview replaces the
+  one waiting, so dragging a slider doesn't build a backlog) and `save_lane` (saving
+  projects, see section 10).
 
 **Applying while the user keeps working.** `_start_apply` keeps the layer image as it was
 when the work started (`base`, a free copy-on-write copy). When the result is back,
@@ -850,8 +868,8 @@ result is always the filter applied to the pixels it lands on.
 a result is shown only if it's the newest request and the layer didn't change meanwhile.
 
 **Still on the UI thread:** undo/redo replay (a rebuild re-runs the steps after the
-nearest kept state, see "Fast redo"), the fill tool, transformations, and opening/saving
-files (which wait for their PNG threads; a wait cursor shows while saving).
+nearest kept state, see "Fast redo"), the fill tool, transformations, and opening files
+(which waits for its PNG threads). Saving runs in the background (section 10).
 
 `flood_fill` is a numpy scanline fill (contiguous region, per-channel tolerance), used by
 the Fill tool.
@@ -921,7 +939,9 @@ cover" and "youtube thumbnail" branches made from it and resized. They live in o
 
 - `add_project(project)` creates the `ProjectView`, connects its signals to **bound
   methods** of the window and adds the tab.
-- `close_tab(i)` asks to save if dirty (any branch), then tears everything down for every
+- `close_tab(i)` first waits for a running background save (or autosave) of the project,
+  asks to save if dirty (any branch), deletes its autosave copy, then tears everything
+  down for every
   branch: `canvas.dispose()`, `doc.dispose()`, `deleteLater()` both, and a moment later
   `release_memory()`. See next-but-one section for why.
 
@@ -940,6 +960,9 @@ close them. **Everything starts closed** (including the Text dock).
   tab in **button order** (`_panel_order`), checks the button and shows the tab. Other code
   (running a filter with settings from the menu) also calls it, and the
   button follows.
+- The panel tabs use `widgets.FitTabBar`: no scroll arrows; when the tabs don't fit the
+  dock, the current tab keeps its full name and the others share the rest, each cut
+  down to at least its first letter + "…" (full name in the tooltip).
 - `close_panel` only removes the tab and hides the panel; the panel object stays in
   `self.panels`, so reopening is instant and keeps its settings. There is one of each
   panel per window, so this doesn't grow memory. Hiding also cancels the filter preview.
@@ -965,7 +988,10 @@ clears it) and the text itself; all stored in `ToolState`.
 
 - `LayersPanel` — rebuilt from scratch (debounced 120 ms) whenever `layers_changed` fires;
   list rows are reversed relative to `doc.layers`. Rows are drawn by `LayerDelegate`
-  (eye icon · thumbnail · name; hidden layers are dimmed). Clicks on the eye are caught by
+  (eye · thumbnail · name; hidden layers are dimmed). The eye is drawn by `_paint_eye` in
+  the row's text color (white on the selected row), not taken from the icon theme.
+  Thumbnails (`_thumbnail`, also used by Branches) are made at the screen's pixel ratio,
+  so they stay sharp on HiDPI screens, with a thin grey frame. Clicks on the eye are caught by
   an event filter on the list's viewport (so they toggle visibility without selecting the
   row); double-click on the name renames. Both go through `doc.set_layer_props`, so they're
   undoable. The last row is the **canvas** (size and fill color, no eye). It is only
@@ -986,10 +1012,23 @@ clears it) and the text itself; all stored in `ToolState`.
 
 ## 10. Startup, dialogs and the project file format
 
-**Startup** (`app.py → main()`): create the `QApplication` and icon. With file arguments, open
+**Startup** (`app.py → main()`): create the `QApplication`, apply the theme, set the
+icon, install the crash log (`crashlog.install`), make this run's recovery folder
+(`recovery.Session`) and offer to restore projects left by a crash (`_offer_recovery`). With file arguments, open
 them straight into a `MainWindow`; otherwise show the `WelcomeWindow`. The welcome window
 calls back into `main()`'s `open_editor`, which lazily creates the main window, runs the
 New/Open dialog, and only closes the welcome window if a project actually got opened.
+
+**The look** (`theme.py`): the app uses the **Fusion** style on every system, with our
+own light and dark palettes (purple accent, like the icon). The palette follows the
+system's light/dark setting (`styleHints().colorScheme()`, unknown counts as light) and
+changes live through `colorSchemeChanged`. Why not the system style: the pip PySide6
+has no Breeze style, and Windows/macOS would each look different; one style means one
+look to test. `AppStyle` is a `QProxyStyle` over Fusion that only draws the tab close
+button (a plain ×; Fusion took a red square from the KDE icon theme). Custom drawing
+should take its colors from the palette (`option.palette` in delegates) so it works in
+both themes; the layer eye, for example, is drawn by hand in the row's text color. Test
+scripts that don't call `theme.apply_theme(app)` get the platform's default look.
 
 **Canvas Properties** (`dialogs.CanvasDialog`): width, height, keep aspect ratio,
 "Scale the image" (on = `doc.scale`, i.e. Resize Image; off = `doc.resize_canvas` with the
@@ -1017,7 +1056,22 @@ preview.png          256-px thumbnail of the current branch, flattened
 
 A layer that is still identical in several branches (same `QImage.cacheKey()`) is written
 once and referenced by each; loading shares it again, so it stays one copy in memory.
-`Project.save()` / `Project.load()` handle it. PNG encoding/decoding is the slow part,
+`Project.save()` / `Project.load()` handle it. Saving has three parts, so the window can
+do the slow one in the background: `prepare_save(path)` (UI thread, fast) collects the
+manifest and QImage copies of the layers (shared copy-on-write, so free; later edits get
+their own pixels) and a snapshot of the current branch for the preview; the returned
+`SaveJob.run()` (any thread) encodes the PNGs, writes the zip under a temporary name
+(`.<name>.saving`) next to the target and renames it over the target, so a crash or full
+disk mid-save never breaks the old file; `finish_save(job)` (UI thread) marks the
+project saved. It only marks what is really in the file: a branch whose undo stack moved
+during the save stays unsaved (and `resetClean()` forgets its old clean point), and the
+branch structure counts as saved only if `_structure_version` didn't change (the
+`_structure_dirty` flag is a property over that counter). `save()` does all three in a
+row. `MainWindow._save_to` runs `run()` on its own `save_lane`, so a save never waits
+behind a filter; `project.saves_running` counts running saves, and closing a tab first
+waits for them (`_wait_for_saves`, which runs the event loop without user input). With
+`wait=True` (Save in the "Save changes?" box) `_save_to` returns only when the file is
+written. PNG encoding/decoding is the slow part,
 so it runs on up to 8 threads (`_pool()`): Qt's encoder lets go of the GIL, Qt's
 *decoder* doesn't, so `_png_image` decodes with `cv2.imdecode` (same pixels; falls back to
 Qt for anything that isn't 8-bit RGBA). Layers are written with PNG quality 80 (zlib's
@@ -1030,6 +1084,82 @@ confused with the canvas row. `canvas_color` is `"#AARRGGBB"` or `null`.
 `Project.from_image()` opens a regular image as a transparent canvas of the image's size
 with the image as one layer (named after the file). Export (File → Export) flattens with `composite()` and
 adds a white background for formats without transparency (JPEG, BMP).
+
+### Autosave and crash recovery (`recovery.py`)
+
+Projects with unsaved changes are copied now and then into a **recovery folder** in the
+app's data folder (`QStandardPaths.AppLocalDataLocation`/recovery; on Linux
+`~/.local/share/Vikonad/Magical Pillow/recovery`), never next to the user's files.
+
+- Each running app has its own **session folder** (`<date>-<time>-<pid>`) with a
+  `QLockFile` named `lock`, held while the app runs. A folder whose lock can be taken
+  belongs to an app that is gone (crashed or killed). The locks use `setStaleLockTime(0)`:
+  Qt's default counts any lock older than 30 s as stale, which would let a second app
+  take over a running app's folder. With 0, a lock is stale only if its process is gone.
+- In the folder, each project has `pN.mpillow` (a normal project file, written by
+  `prepare_save` + `SaveJob.run` on the save lane, so autosave doesn't block the window)
+  and `pN.json` (name, original file, time). The .json is written last, by rename: a copy
+  only counts once its description exists.
+- **When**: `MainWindow._autosave_tick` runs every `AUTOSAVE_CHECK_MS` (30 s). A project
+  is copied if it changed since its last copy (`Project.edit_count`, which counts every
+  undo-stack move in any branch and every branch change) and either `AUTOSAVE_SECONDS`
+  (180) passed or `AUTOSAVE_EDITS` (25) edits were made. Not while a stroke is half drawn
+  (`CanvasView.stroking`) or a save of that project runs. Autosave never changes the
+  project's path, name or unsaved state.
+- **Copies are deleted** when the project is saved (and clean), undone back to its saved
+  state (next tick), or closed; the whole session folder when the app quits normally
+  (`aboutToQuit` → `Session.close`).
+- **After a crash**, `recovery.Orphans` finds the other folders it can lock (and keeps
+  them locked while the user decides, so a second app starting meanwhile doesn't offer
+  them too). Folders without copies are deleted silently. `dialogs.RecoveryDialog` lists
+  the copies with check boxes: **Restore** (the checked ones; unchecked ones are kept),
+  **Delete All** (asks first) or **Later** (keep everything, ask next time).
+  `MainWindow.restore` loads each copy, gives it back its name and original path, marks
+  it unsaved (`_structure_dirty`), and moves the copy into this app's own folder, so it
+  stays safe until the user saves. Undo history isn't in `.mpillow` files, so a restored
+  project starts with an empty history.
+- Test scripts don't call `start_autosave`, so they never write to the real folder;
+  `recovery.ROOT` points it somewhere else.
+
+### Crash log (`crashlog.py`)
+
+`crashlog.install(app)` routes unexpected errors to a log file and an error dialog:
+
+- `sys.excepthook`: errors on the UI thread. PySide6 calls it for exceptions in slots
+  and timers and then keeps running, so the app stays open.
+- `threading.excepthook`: errors in other threads (the lanes catch their own).
+- `MainWindow._safe` (around every action) uses `crashlog.handle` too, with the action's
+  name as "where".
+- `faulthandler` writes the Python stack of every thread to `logs/fatal-<pid>.log` when the
+  app dies hard (segfault). A normal quit deletes the empty file; the next start deletes
+  empty ones of apps that are gone and keeps the ones with a stack dump.
+
+A report has the time, where, the error, OS, Python, PySide6/Qt, Pillow, numpy, OpenCV
+versions and the traceback. It is written to `logs/error-<time>-<pid>.log` (only the
+newest `MAX_LOGS` = 30 are kept) and shown in `ErrorDialog` ("Copy error report", "Open
+log folder", Close), always on the UI thread (`_Bridge`, a queued signal). Only one
+dialog at a time: more errors meanwhile are logged and counted in the open dialog.
+Nothing is sent anywhere.
+
+### Files changed by other programs
+
+Each project remembers `disk_stamp` = (modification time, size) of its file from when we
+last read or wrote it (`project.file_stamp`; `SaveJob.run` records it right after its own
+rename, and Export updates it when it writes over the image a project came from). A
+`QFileSystemWatcher` on the open files (re-armed by `_watch_files` after every change,
+since rename-replaced files are new files) starts `_check_disk`, which runs only while the
+window is active (and again whenever it becomes active), so nothing pops up while the
+user works in the other program:
+
+- changed: "Load from disk" (`_reload`: a fresh copy in the same tab position) or "Keep
+  this version" (marks the project unsaved);
+- deleted or moved: a notice, and the project is marked unsaved.
+
+Each state of the file is asked about once (`disk_answered`; a deleted file uses the
+marker `"deleted"`, since its stamp is None). Projects with a save running are skipped:
+their own save sets the stamp when it is done. As a second line of defence,
+`_may_overwrite` asks before Save writes over a file that changed since we last saw it
+(for when no notification came, e.g. some network folders).
 
 ---
 

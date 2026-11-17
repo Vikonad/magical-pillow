@@ -10,11 +10,12 @@ Checkpoints are copies of the document taken before a step. Taking one is free (
 is copy-on-write); once a layer is changed afterwards, the checkpoint's old copy of it is
 compressed in the background. One checkpoint is kept before the first step; more are
 added only when replaying since the last one would take longer than CHECKPOINT_COST
-seconds, and their total size is capped by CHECKPOINT_BUDGET.
+seconds, and their total size is capped by checkpoint_budget().
 See docs/ARCHITECTURE.md, "Undo / redo".
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 import zlib
@@ -31,8 +32,53 @@ from .strokes import STROKE_NAMES, StrokeStyle, draw_shape, shape_bounds, stroke
 
 CHECKPOINT_COST = 0.25                     # max seconds of replay before a new checkpoint is taken
 CHECKPOINT_EVERY = 64                      # ... or after this many steps
-CHECKPOINT_BUDGET = 256 * 1024 * 1024      # bytes of pixel data checkpoints may hold
+# How many bytes of pixel data one document's checkpoints may hold: see checkpoint_budget().
+CHECKPOINT_BUDGET = None                   # fixed number of bytes, or None = automatic (below)
+CHECKPOINT_BUDGET_MIN = 256 * 1024 * 1024  # automatic: at least this much,
+CHECKPOINT_BUDGET_LAYERS = 12              # ... room for this many canvas-size layers,
+CHECKPOINT_BUDGET_RAM = 1 / 8              # ... but never more than this part of the RAM
 MAX_LAYER_PIXELS = 64_000_000              # Resize Image cuts a bigger layer to the canvas (see scale)
+
+def physical_memory() -> int:
+    """Bytes of RAM in the computer, or 8 GB if the system won't say."""
+    try:
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:   # Linux, macOS
+            return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        import ctypes   # Windows
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return int(st.ullTotalPhys)
+    except Exception:
+        pass
+    return 8 * 1024 ** 3
+
+
+def checkpoint_budget(width: int, height: int) -> int:
+    """How many bytes a document's checkpoints may hold.
+
+    A fixed 256 MB was only ~3 checkpoints of a 6000×4000 photo layer, so undoing far
+    back ran slow filters again (seconds per step). The budget now grows with the image:
+    room for CHECKPOINT_BUDGET_LAYERS layers of canvas size (compressed checkpoint
+    layers count with their compressed size, so usually more fit), at least
+    CHECKPOINT_BUDGET_MIN, and at most CHECKPOINT_BUDGET_RAM of the computer's memory.
+    The memory is only used if the history really holds that many changed layers.
+    A fixed CHECKPOINT_BUDGET (e.g. from a future Preferences dialog) wins.
+    """
+    if CHECKPOINT_BUDGET is not None:
+        return CHECKPOINT_BUDGET
+    want = CHECKPOINT_BUDGET_LAYERS * width * height * 4
+    cap = int(physical_memory() * CHECKPOINT_BUDGET_RAM)
+    return max(CHECKPOINT_BUDGET_MIN, min(want, cap))
+
 
 # Compressing checkpoint layers (see Document._compact) runs here, not on the UI thread:
 # zlib takes ~0.6 s for a 6000×4000 layer, and it lets go of Python's lock while it works.
@@ -361,12 +407,13 @@ class Document(QObject):
         return total
 
     def _trim_checkpoints(self, newest: "Action"):
-        """Keep checkpoint memory under CHECKPOINT_BUDGET by dropping the oldest ones
+        """Keep checkpoint memory under checkpoint_budget() by dropping the oldest ones
         (never the first or the newest). Dropping one makes undo slower, never wrong."""
         stack = self.undo_stack
         holders = [c for c in (stack.command(k) for k in range(stack.index())) if c.checkpoint is not None]
         holders.append(newest)
-        while len(holders) > 2 and self._checkpoint_bytes(holders) > CHECKPOINT_BUDGET:
+        budget = checkpoint_budget(self.width, self.height)
+        while len(holders) > 2 and self._checkpoint_bytes(holders) > budget:
             holders.pop(1).checkpoint = None
 
     def _queue_compact(self):

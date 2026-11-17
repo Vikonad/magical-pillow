@@ -161,12 +161,40 @@ def contour(pim):
 
 
 
+def _stats_mask(alpha: np.ndarray) -> np.ndarray | None:
+    """Which pixels whole-image statistics (histograms, percentiles) should look at.
+
+    Fully transparent pixels can't be seen, and after `_fill_clear` they carry copies of
+    the edge colors, so counting them would skew the statistics (a small cut-out on a big
+    empty layer would be measured mostly by its outline colors). Like `_fill_clear`,
+    only pixels with alpha >= 128 (or the strongest alpha there is) count: nearly
+    transparent pixels have very coarse colors (alpha 1 allows only 0 or 255) that would
+    land in the histogram's extremes. Returns None when every pixel counts.
+    """
+    top = int(alpha.max())
+    if top == 0 or alpha.min() >= min(128, top):
+        return None
+    return alpha >= min(128, top)
+
+
+def _with_stats_mask(fn):
+    """Wrap fn(rgb_image, mask_image_or_None) as an RGB-only operation, where the mask
+    (mode "L") marks the pixels its statistics should count (see `_stats_mask`)."""
+    def run(pim: Image.Image) -> Image.Image:
+        rgb, a = _split_alpha(pim)
+        m = _stats_mask(np.asarray(a))
+        out = fn(rgb, None if m is None else Image.fromarray(m.view(np.uint8) * 255, "L")).convert("RGB")
+        out.putalpha(a)
+        return out
+    return run
+
+
 def auto_contrast(pim):
-    return _rgb_only(lambda im: ImageOps.autocontrast(im, cutoff=1))(pim)
+    return _with_stats_mask(lambda im, mask: ImageOps.autocontrast(im, cutoff=1, mask=mask))(pim)
 
 
 def equalize(pim):
-    return _rgb_only(ImageOps.equalize)(pim)
+    return _with_stats_mask(lambda im, mask: ImageOps.equalize(im, mask=mask))(pim)
 
 
 # --------------------------------------------------------------------------- effects
@@ -734,12 +762,15 @@ def sketch_edges(pim, width=8, darkness=2.0, color="Gray"):
 NOISE_COLORS = ["Color", "Monochrome"]
 
 
-def _noise_rgb(fn):
+def _noise_rgb(fn, stats_mask: bool = False):
     """Run fn(rgb: float32 H×W×3 in 0..1) -> rgb on the whole image (not in strips: the
-    noise must come from one random sequence); result clipped and rounded, alpha kept."""
+    noise must come from one random sequence); result clipped and rounded, alpha kept.
+    With `stats_mask`, fn is called as fn(rgb, mask): `_stats_mask` of the alpha (or
+    None), for effects that measure the whole image."""
     def run(pim):
         rgb, a = _split_alpha(pim)
-        out = fn(np.asarray(rgb).astype(np.float32) / 255)
+        arr = np.asarray(rgb).astype(np.float32) / 255
+        out = fn(arr, _stats_mask(np.asarray(a))) if stats_mask else fn(arr)
         im = Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), "RGB")
         im.putalpha(a)
         return im

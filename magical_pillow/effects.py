@@ -158,18 +158,15 @@ def oil_painting(pim, size=4, levels=20, texture=30):
     brush of radius `size` around it, and the average color of those pixels. That turns
     detail into flat dabs of paint. `levels` is how many brightness steps are told apart;
     `texture` adds a little relief, as if lit from the top left."""
-    def fn(a8):
+    def paint(a8, q, r, n):
+        """The two counting passes on one piece of the image (see fn)."""
         cv2 = _cv()
-        r = max(1, int(size))
-        n = max(2, int(levels))
         k = (2 * r + 1, 2 * r + 1)
-        lum = cv2.cvtColor(a8, cv2.COLOR_RGB2GRAY)
-        q = (lum.astype(np.uint16) * n // 256).astype(np.uint8)
         # A window sum fits in 16 bits up to radius 7 (15² × 255); bigger needs floats.
         depth = cv2.CV_16U if r <= 7 else cv2.CV_32F
         # Pass 1: the most common level in each window (only counts: cheap).
-        best = np.zeros(lum.shape, np.float32 if depth == cv2.CV_32F else np.uint16)
-        mode = np.zeros(lum.shape, np.uint8)
+        best = np.zeros(q.shape, np.float32 if depth == cv2.CV_32F else np.uint16)
+        mode = np.zeros(q.shape, np.uint8)
         for lv in range(n):
             m = cv2.compare(q, lv, cv2.CMP_EQ) // 255
             cnt = cv2.boxFilter(m, depth, k, normalize=False, borderType=cv2.BORDER_REFLECT)
@@ -182,7 +179,26 @@ def oil_painting(pim, size=4, levels=20, texture=30):
             s = cv2.boxFilter(cv2.bitwise_and(a8, a8, mask=m), depth, k, normalize=False,
                               borderType=cv2.BORDER_REFLECT)
             cv2.copyTo(s, cv2.compare(mode, lv, cv2.CMP_EQ), total)
-        out = total.astype(np.float32) / np.maximum(best, 1).astype(np.float32)[..., None]
+        return total.astype(np.float32) / np.maximum(best, 1).astype(np.float32)[..., None]
+
+    def fn(a8):
+        cv2 = _cv()
+        r = max(1, int(size))
+        n = max(2, int(levels))
+        lum = cv2.cvtColor(a8, cv2.COLOR_RGB2GRAY)
+        q = (lum.astype(np.uint16) * n // 256).astype(np.uint8)
+        # The passes run in strips on several threads (2n box filters over the whole
+        # image were 3.5 s on 6000×4000). A window reaches r rows up and down, so each
+        # strip is computed with r extra rows on both sides and only its own rows are
+        # kept: exactly the same pixels as one big pass. At the image's top and bottom
+        # the strip starts at the real edge, so BORDER_REFLECT sees the same rows too.
+        h = a8.shape[0]
+        out = np.empty(a8.shape, np.float32)
+
+        def strip(y0, y1):
+            t0, t1 = max(0, y0 - r), min(h, y1 + r)
+            out[y0:y1] = paint(a8[t0:t1], q[t0:t1], r, n)[y0 - t0:y1 - t0]
+        io._in_strips(h, strip)
         if texture:
             # Relief: light from the top left on the (slightly smoothed) paint surface.
             # The surface is smoothed over about a brush width, so the light catches the
@@ -1578,10 +1594,13 @@ def _rgb_from_hsv(hsv):
     return _cv().cvtColor(np.ascontiguousarray(hsv, np.float32), _cv().COLOR_HSV2RGB)
 
 
-def _stretch(x, low=0.5, high=99.5):
+def _stretch(x, low=0.5, high=99.5, mask=None):
     """Spread x so its darkest `low` % maps to 0 and brightest `high` % to 1 (auto levels,
-    measured on a fixed sample so it is fast and always the same)."""
-    flat = x.ravel()
+    measured on a fixed sample so it is fast and always the same). With `mask` (see
+    imageops._stats_mask), only those pixels are measured, so transparent areas don't count."""
+    flat = x[mask] if mask is not None else x.ravel()
+    if flat.size == 0:
+        flat = x.ravel()
     sample = flat[:: max(1, flat.size // 200000)]
     lo, hi = np.percentile(sample, [low, high])
     return np.clip((x - lo) / max(float(hi - lo), 1e-3), 0, 1)
@@ -1631,14 +1650,14 @@ def duotone(pim, preset="Blue & pink", mode="Duotone", dark="#1a1a6e", middle="#
         cols = [dark, middle, light] if mode == "Tritone" else [dark, light]
     lut = io._gradient(cols, 1024)
 
-    def fn(a):
-        lum = _stretch(_luma(a), 0.5, 99.5)
+    def fn(a, mask):
+        lum = _stretch(_luma(a), 0.5, 99.5, mask)
         c = contrast / 100
         lum = lum + (_smoothstep(0, 1, lum) - lum) * c * 2 if c > 0 else lum
         lum = np.clip(lum, 0, 1)
         idx = (lum * (len(lut) - 1) + 0.5).astype(np.intp)
         return _mix(a, lut[idx], amount)
-    return _rgb_image(fn)(pim)
+    return _rgb_image(fn, stats_mask=True)(pim)
 
 
 INFRARED_STYLES = ["Black and white", "Aerochrome (red)", "Blue sky, golden leaves"]
@@ -1702,7 +1721,7 @@ def thermal(pim, palette="Iron", heat="Warm colors", softness=40, contrast=50, s
     low-resolution heat sensor; a little sensor noise is added."""
     lut = io._gradient(THERMAL_PALETTES[palette], 1024)
 
-    def fn(a):
+    def fn(a, mask):
         h, w = a.shape[:2]
         rng = np.random.default_rng(seed)
         t = _luma(a)
@@ -1712,10 +1731,10 @@ def thermal(pim, palette="Iron", heat="Warm colors", softness=40, contrast=50, s
         sig = softness / 100 * min(w, h) * 0.006
         if sig > 0.3:
             t = _soft_blur(t, sig)
-        t = _stretch(t, 1 + contrast / 25, 99.5 - contrast / 50)
+        t = _stretch(t, 1 + contrast / 25, 99.5 - contrast / 50, mask)
         t = np.clip(t + rng.standard_normal(t.shape, dtype=np.float32) * 0.012, 0, 1)
         return lut[(t * (len(lut) - 1) + 0.5).astype(np.intp)]
-    return _rgb_image(fn)(pim)
+    return _rgb_image(fn, stats_mask=True)(pim)
 
 
 NIGHT_SCOPES = ["None", "Circle", "Binoculars"]

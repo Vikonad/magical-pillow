@@ -5,19 +5,20 @@ import ctypes
 import functools
 import gc
 import inspect
+import os
 import random
 import sys
 import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QFileSystemWatcher, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QPainter, QTransform, QUndoGroup
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, QGridLayout, QInputDialog, QLabel,
                                QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
-from . import document, effects, imageops, jobs
+from . import crashlog, document, effects, imageops, jobs, recovery
 from .canvas import CanvasView
 from .dialogs import CanvasDialog, NewProjectDialog
 from .document import Document, Layer, new_image
@@ -26,8 +27,9 @@ from .panels.info_panels import AnalysisPanel
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
 from .panels.tool_panels import DrawingPanel, EffectsPanel, FiltersPanel, TransformPanel, UtilityPanel
-from .project import FIRST_BRANCH, PROJECT_EXT, Project
+from .project import FIRST_BRANCH, PROJECT_EXT, Project, file_stamp
 from .tools import TOOL_PANEL, TOOLS, ToolState
+from .widgets import FitTabBar
 
 APP_TITLE = "Magical Pillow"
 
@@ -127,9 +129,20 @@ class MainWindow(QMainWindow):
         # preview jobs replace each other, so only the newest preview is computed.
         self.apply_lane = jobs.Lane("apply", latest_only=False, parent=self)
         self.preview_lane = jobs.Lane("preview", latest_only=True, parent=self)
+        # Saves run on their own lane, so a save never waits behind a slow filter.
+        self.save_lane = jobs.Lane("save", latest_only=False, parent=self)
         self.apply_lane.busy_changed.connect(self._lanes_busy_changed)
         self.preview_lane.busy_changed.connect(self._lanes_busy_changed)
+        self.save_lane.busy_changed.connect(self._lanes_busy_changed)
         self._release_pending = False             # see _release_memory_soon
+        # Autosave (recovery.py). Off until start_autosave() gives it a recovery folder:
+        # app.main() does that; test scripts don't, so they never write there.
+        self.recovery: recovery.Session | None = None
+        self._autosave_timer = QTimer(self, interval=recovery.AUTOSAVE_CHECK_MS, timeout=self._autosave_tick)
+        # Notice when another program changes or deletes an open file (see _check_disk).
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.fileChanged.connect(self._on_file_changed)
+        self._disk_timer = QTimer(self, singleShot=True, interval=400, timeout=self._check_disk)
         self.project: Project | None = None
         self.doc: Document | None = None         # the current branch of the current project
         self.canvas: CanvasView | None = None
@@ -165,9 +178,12 @@ class MainWindow(QMainWindow):
         try:
             fn()
         except Exception as exc:  # keep the app alive and tell the user
-            traceback.print_exc()
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, APP_TITLE, f"Something went wrong:\n\n{exc}")
+            if crashlog.installed():   # log it and show the error dialog (see crashlog.py)
+                crashlog.handle(*sys.exc_info(), where=f"action {getattr(fn, '__name__', fn)}")
+            else:
+                traceback.print_exc()
+                QMessageBox.critical(self, APP_TITLE, f"Something went wrong:\n\n{exc}")
 
     def _build_actions(self):
         A = self._act
@@ -309,6 +325,7 @@ class MainWindow(QMainWindow):
         tl.addLayout(grid)
         tl.addSpacing(6)
         self.panel_tabs = QTabWidget()
+        self.panel_tabs.setTabBar(FitTabBar())   # shrinks tabs instead of scrolling them
         self.panel_tabs.setDocumentMode(True)
         tl.addWidget(self.panel_tabs, 1)
         self.panels: dict[str, QWidget] = {}  # every panel made so far, open or closed
@@ -475,6 +492,7 @@ class MainWindow(QMainWindow):
             index = sum(1 for n in self._panel_order[:pos]
                         if n in self.panels and self.panel_tabs.indexOf(self.panels[n]) != -1)
             self.panel_tabs.insertTab(index, panel, name)
+            self.panel_tabs.setTabToolTip(index, name)   # the name may be cut short
         self._set_panel_open(name, True)
         self.left_dock.show()
         if focus:
@@ -531,10 +549,13 @@ class MainWindow(QMainWindow):
         view.branch_shown.connect(self._on_branch_shown)
         project.meta_changed.connect(self._on_project_meta)
         project.branches_changed.connect(self._on_project_meta)
+        project.autosaved_edits = project.edit_count   # nothing to autosave yet
+        project.last_autosave = recovery.now()
         idx = self.tabs.addTab(view, "")
         self._update_tab_title(view)
         self.tabs.setCurrentIndex(idx)
         view.canvas.setFocus()
+        self._watch_files()
 
     def _make_canvas(self, doc: Document) -> CanvasView:
         canvas = CanvasView(doc, self.tools)
@@ -678,6 +699,7 @@ class MainWindow(QMainWindow):
             return True
         view = self.tabs.widget(index)
         project = view.project
+        self._wait_for_saves(project)   # a save still running decides whether it's dirty
         if project.is_dirty:
             self.tabs.setCurrentIndex(index)
             r = QMessageBox.question(
@@ -686,7 +708,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
             if r == QMessageBox.StandardButton.Cancel:
                 return False
-            if r == QMessageBox.StandardButton.Save and not self.save():
+            if r == QMessageBox.StandardButton.Save and not self.save(wait=True):
                 return False
         view.dispose()
         self.tabs.removeTab(index)
@@ -694,6 +716,9 @@ class MainWindow(QMainWindow):
             self._discard(doc, view.drop(doc))
         view.deleteLater()
         project.deleteLater()
+        if self.recovery is not None:
+            self.recovery.remove(project)   # saved or discarded: its copy isn't needed any more
+        self._watch_files()
         # Run after Qt has processed the deferred deletions above.
         self._release_memory_soon()
         return True
@@ -729,22 +754,30 @@ class MainWindow(QMainWindow):
             if view.project.path == path:
                 self.tabs.setCurrentIndex(i)
                 return True
-        try:
-            project = Project.load(path) if path.suffix.lower() == PROJECT_EXT else Project.from_image(path)
-        except Exception as exc:
-            QMessageBox.critical(self, APP_TITLE, f"Could not open {path.name}:\n\n{exc}")
+        project = self._load(path)
+        if project is None:
             return False
         self.add_project(project)
         return True
 
-    def save(self) -> bool:
+    def _load(self, path: Path) -> Project | None:
+        """Read a project or image file; shows an error and returns None if that fails."""
+        try:
+            return Project.load(path) if path.suffix.lower() == PROJECT_EXT else Project.from_image(path)
+        except Exception as exc:
+            QMessageBox.critical(self, APP_TITLE, f"Could not open {path.name}:\n\n{exc}")
+            return None
+
+    def save(self, wait: bool = False) -> bool:
+        """Save the current project (asks for a name the first time). The writing happens
+        in the background unless `wait`; see `_save_to`."""
         if self.project is None:
             return False
         if self.project.path is None or self.project.path.suffix.lower() != PROJECT_EXT:
-            return self.save_as()
-        return self._save_to(self.project.path)
+            return self.save_as(wait)
+        return self._save_to(self.project.path, wait)
 
-    def save_as(self) -> bool:
+    def save_as(self, wait: bool = False) -> bool:
         if self.project is None:
             return False
         p = self.project
@@ -755,20 +788,67 @@ class MainWindow(QMainWindow):
         path = Path(path)
         if path.suffix.lower() != PROJECT_EXT:
             path = path.with_suffix(PROJECT_EXT)
-        return self._save_to(path)
+        return self._save_to(path, wait)
 
-    def _save_to(self, path: Path) -> bool:
-        self.statusBar().showMessage(f"Saving {path.name}…")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)   # big projects take a second or two
+    def _save_to(self, path: Path, wait: bool = False) -> bool:
+        """Save the current project to `path` without blocking the window.
+
+        `Project.prepare_save` collects the layers on this thread (fast: the images are
+        shared copy-on-write), the save lane encodes and writes them (2.6 s for a
+        6000×4000 project with 11 layers), and `finish_save` marks the project saved when
+        that is done. The user can keep editing meanwhile; those edits stay unsaved.
+        With `wait` (saving before closing a tab), this returns only when the file is
+        written, and returns whether that worked. Without it, it returns True once the
+        save has started; errors are shown when they happen.
+        """
+        project = self.project
+        if not self._may_overwrite(project, path):
+            return False
         try:
-            self.project.save(path)
+            job = project.prepare_save(path)
         except Exception as exc:
-            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, APP_TITLE, f"Could not save:\n\n{exc}")
             return False
-        QApplication.restoreOverrideCursor()
-        self.statusBar().showMessage(f"Saved {path}", 4000)
+        project.saves_running += 1
+        outcome = {}
+
+        def done(job):                  # UI thread
+            project.saves_running -= 1
+            project.finish_save(job)
+            outcome["ok"] = True
+            self.statusBar().showMessage(f"Saved {job.path}", 4000)
+            if self.recovery is not None and not project.is_dirty:
+                self.recovery.remove(project)
+            self._watch_files()
+
+        def failed(exc):                # UI thread
+            project.saves_running -= 1
+            outcome["ok"] = False
+            self.statusBar().clearMessage()
+            QMessageBox.critical(self, APP_TITLE, f"Could not save {path.name}:\n\n{exc}")
+
+        self.statusBar().showMessage(f"Saving {path.name}…")
+        self.save_lane.submit(job.run, done, failed)
+        if wait:
+            self._wait_for_saves(project)
+            return outcome.get("ok", False)
         return True
+
+    def _wait_for_saves(self, project: Project):
+        """Block until the project's background saves are done (before closing it).
+
+        Runs the event loop so the save's "done" callback can arrive, but without user
+        input, so nothing can be clicked or edited meanwhile.
+        """
+        if not project.saves_running:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            flags = QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents | QEventLoop.ProcessEventsFlag.WaitForMoreEvents
+            while project.saves_running:
+                QApplication.processEvents(flags)
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def export(self):
         """Export the current branch."""
@@ -789,6 +869,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, APP_TITLE, f"Could not export to {path}")
             return
         self.statusBar().showMessage(f"Exported {path}", 4000)
+        for view in self._views():   # exported over the image a project was opened from
+            if view.project.path is not None and view.project.path.resolve() == path.resolve():
+                view.project.disk_stamp = file_stamp(path)
 
     def import_layer(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import Image as Layer", "", f"Images ({_image_filter()})")
@@ -934,8 +1017,190 @@ class MainWindow(QMainWindow):
         self.apply_lane.submit(work, done, failed)
         self.statusBar().showMessage(f"Applying {name}…")
 
+    # ================================================================== files changed on disk
+    def _watch_files(self):
+        """Watch exactly the files of the open projects. Called after anything that adds,
+        removes or rewrites one.
+
+        Every path is removed and added again, even if `files()` still lists it: a file
+        replaced by a rename (as our own save does, and many programs) is a new file, and
+        whether the old watch follows it depends on the system. It's a handful of files,
+        so re-adding them all is cheap. (Activating the window checks again anyway.)
+        """
+        if self._watcher.files():
+            self._watcher.removePaths(self._watcher.files())
+        wanted = [str(v.project.path) for v in self._views()
+                  if v.project.path is not None and v.project.path.exists()]
+        if wanted:
+            self._watcher.addPaths(wanted)
+
+    def _on_file_changed(self, _path: str):
+        self._disk_timer.start()      # several events come in a burst: check once
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self._disk_timer.start()  # changes made while the user was in another program
+
+    def _check_disk(self):
+        """Ask about open files that another program changed or deleted.
+
+        Each project remembers its file's (time, size) from when we last read or wrote
+        it (`disk_stamp`). This runs only while our window is active, so nothing pops up
+        while the user works in the other program; a change made meanwhile is noticed
+        when they come back. Each new state of the file is asked about once.
+        """
+        self._watch_files()
+        if not self.isActiveWindow() or QApplication.activeModalWidget() is not None:
+            return                    # asked again on the next activation
+        for view in self._views():
+            p = view.project
+            if p.path is None or p.saves_running:
+                continue              # our own save; it sets disk_stamp when it is done
+            st = file_stamp(p.path)
+            # A deleted file has no stamp (None), which must not match "never asked" (None).
+            key = st if st is not None else "deleted"
+            if st == p.disk_stamp or key == p.disk_answered:
+                continue
+            p.disk_answered = key
+            self.tabs.setCurrentWidget(view)
+            if st is None:
+                QMessageBox.warning(self, APP_TITLE,
+                                    f"“{p.path.name}” was deleted or moved by another program.\n\n"
+                                    "The project is still open here. Save it to keep it.")
+                p._structure_dirty = True
+                continue
+            lose = "\n\nYour unsaved changes here would be lost." if p.is_dirty else ""
+            box = QMessageBox(QMessageBox.Icon.Question, APP_TITLE,
+                              f"“{p.path.name}” was changed by another program.\n\n"
+                              f"Load the new version from disk, or keep the one open here?{lose}",
+                              parent=self)
+            reload_button = box.addButton("Load from disk", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Keep this version", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is reload_button:
+                self._reload(view)
+            else:
+                p._structure_dirty = True   # differs from the file now: saving is needed
+
+    def _reload(self, view: "ProjectView"):
+        """Replace a project by a fresh copy of its file, in the same tab position."""
+        old = view.project
+        new = self._load(old.path)
+        if new is None:
+            return
+        index = self.tabs.indexOf(view)
+        for b in old.branches:           # closing must not ask "Save changes?"
+            b.undo_stack.setClean()
+        old._structure_dirty = False
+        self.close_tab(index)
+        self.add_project(new)
+        self.tabs.tabBar().moveTab(self.tabs.indexOf(self._view_of(new)), index)
+        self.tabs.setCurrentIndex(index)
+
+    def _may_overwrite(self, project: Project, path: Path) -> bool:
+        """Before saving over `path`: if another program changed it since we last read or
+        wrote it (and the user wasn't asked about that yet), ask first."""
+        if project.path is None or path != project.path or project.disk_stamp is None:
+            return True
+        st = file_stamp(path)
+        if st is None or st == project.disk_stamp or st == project.disk_answered:
+            return True
+        r = QMessageBox.question(self, APP_TITLE,
+                                 f"“{path.name}” was changed by another program since you opened it.\n\n"
+                                 "Save over it anyway? The other program's changes would be lost.",
+                                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                                 QMessageBox.StandardButton.Cancel)
+        if r != QMessageBox.StandardButton.Save:
+            return False
+        project.disk_answered = st
+        return True
+
+    # ================================================================== autosave
+    def start_autosave(self, session: "recovery.Session"):
+        """Autosave changed projects into `session`'s folder from now on (see recovery.py)."""
+        self.recovery = session
+        self._autosave_timer.start()
+
+    def _autosave_tick(self):
+        """Every AUTOSAVE_CHECK_MS: autosave each project that changed since its last copy,
+        if AUTOSAVE_SECONDS have passed since that copy or AUTOSAVE_EDITS edits were made."""
+        if self.recovery is None:
+            return
+        for view in self._views():
+            p = view.project
+            if not p.is_dirty:
+                # Saved, or undone back to the saved state: the file on disk is enough.
+                if self.recovery.has_copy(p):
+                    self.recovery.remove(p)
+                p.autosaved_edits = p.edit_count
+                continue
+            edits = p.edit_count - p.autosaved_edits
+            if edits == 0 or p.saves_running:
+                continue
+            canvas = view.currentWidget()
+            if canvas is not None and canvas.stroking:
+                continue      # half a stroke: try again next time
+            if recovery.now() - p.last_autosave >= recovery.AUTOSAVE_SECONDS or edits >= recovery.AUTOSAVE_EDITS:
+                self.autosave(p)
+
+    def autosave(self, project: Project):
+        """Write a recovery copy of `project` in the background. It doesn't change the
+        project's own file, path or unsaved state."""
+        session = self.recovery
+        path = session.file_for(project)
+        edits = project.edit_count
+        project.last_autosave = recovery.now()   # also when it fails: retry after the interval
+        try:
+            job = project.prepare_save(path)
+        except Exception as exc:
+            self.statusBar().showMessage(f"Autosave failed: {exc}", 6000)
+            return
+        original, name = project.path, project.name
+        project.saves_running += 1
+
+        def done(_job):                  # UI thread
+            project.saves_running -= 1
+            if self._view_of(project) is None:
+                session.remove(project)  # closed meanwhile (close_tab waits, but be safe)
+                return
+            session.wrote(project, path, original, name)
+            project.autosaved_edits = edits
+            self.statusBar().showMessage("Autosaved", 1500)
+
+        def failed(exc):                 # UI thread; no dialog, it would pop up every few minutes
+            project.saves_running -= 1
+            self.statusBar().showMessage(f"Autosave failed: {exc}", 6000)
+
+        self.save_lane.submit(job.run, done, failed)
+
+    def restore(self, orphans: "recovery.Orphans", entries: list["recovery.Entry"]):
+        """Open autosaved copies left by a crash. Each opens under its original name and
+        file, marked unsaved (its undo history is gone). Its copy moves into this app's
+        recovery folder, so it stays safe until the user saves it."""
+        for entry in list(entries):
+            try:
+                project = Project.load(entry.file)
+            except Exception as exc:
+                QMessageBox.critical(self, APP_TITLE, f"Could not restore “{entry.name}”:\n\n{exc}")
+                continue
+            project.path = entry.original_path
+            project.name = entry.name
+            # The file as it is now: the restored copy is newer, so don't call it "changed".
+            project.disk_stamp = file_stamp(project.path) if project.path else None
+            project._structure_dirty = True          # unsaved: the file on disk is older
+            self.add_project(project)
+            if self.recovery is not None:
+                target = self.recovery.file_for(project)
+                os.replace(entry.file, target)
+                self.recovery.wrote(project, target, project.path, project.name)
+            orphans.forget(entry)
+
+    def _lanes_busy(self) -> bool:
+        return self.apply_lane.busy or self.preview_lane.busy or self.save_lane.busy
+
     def _lanes_busy_changed(self, *_):
-        busy = self.apply_lane.busy or self.preview_lane.busy
+        busy = self._lanes_busy()
         self.busy_bar.setVisible(busy)
         if not busy and self._release_pending:
             self._release_memory_soon()
@@ -952,7 +1217,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(250, self._release_memory_now)
 
     def _release_memory_now(self):
-        if not self._release_pending or self.apply_lane.busy or self.preview_lane.busy:
+        if not self._release_pending or self._lanes_busy():
             return   # nothing to do, or _lanes_busy_changed calls us again when idle
         if document.packing():
             QTimer.singleShot(250, self._release_memory_now)   # checkpoint compression still running

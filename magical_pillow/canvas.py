@@ -82,6 +82,11 @@ class CanvasView(QWidget):
         tools.tool_changed.connect(self._on_tool_changed)
         self._update_cursor()
 
+    @property
+    def stroking(self) -> bool:
+        """True while a stroke is being drawn (its pixels are only half done)."""
+        return self._stroke is not None
+
     def dispose(self):
         """Disconnect from long-lived objects so this canvas and its document can be freed."""
         self._ants_timer.stop()

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, Signal
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QColor, QImage, QPainter
 
 from .document import Document, Layer
 from .imageops import WORK_FORMAT
@@ -39,8 +39,32 @@ class Project(QObject):
         self.path: Path | None = None
         self.branches: list[Document] = []
         self.current = 0
-        self._structure_dirty = False       # branches added/removed/renamed since saving
+        # Branches added/removed/renamed since saving: a counter rather than a flag, so a
+        # save that runs in the background can tell whether it happened *during* the save.
+        self._structure_version = 0
+        self._saved_structure_version = 0
+        self.saves_running = 0              # background saves not finished yet (see MainWindow._save_to)
+        # Grows with every undo-stack move in any branch and every branch change. Autosave
+        # (recovery.py) compares it with the value at its last copy to see what changed.
+        self.edit_count = 0
+        # (modification time, size) of `path` when we last read or wrote it, to notice
+        # changes made by other programs (see MainWindow._check_disk). `disk_answered` is
+        # the state of the file the user was last asked about, so they're asked only once.
+        self.disk_stamp: tuple | None = None
+        self.disk_answered: tuple | None = None
         self._attach(first, 0)
+
+    @property
+    def _structure_dirty(self) -> bool:
+        return self._structure_version != self._saved_structure_version
+
+    @_structure_dirty.setter
+    def _structure_dirty(self, dirty: bool):
+        if dirty:
+            self._structure_version += 1
+            self.edit_count += 1
+        else:
+            self._saved_structure_version = self._structure_version
 
     # ------------------------------------------------------------------ queries
     @property
@@ -68,7 +92,11 @@ class Project(QObject):
     def _attach(self, doc: Document, at: int):
         doc.setParent(self)
         doc.meta_changed.connect(self.meta_changed)
+        doc.undo_stack.indexChanged.connect(self._count_edit)
         self.branches.insert(at, doc)
+
+    def _count_edit(self, *_):
+        self.edit_count += 1
 
     def new_branch(self, name: str, source: int | None = None) -> Document:
         """Create a branch that starts as a copy of branch `source` (default: the current one),
@@ -100,6 +128,7 @@ class Project(QObject):
             return None
         doc = self.branches.pop(index)
         doc.meta_changed.disconnect(self.meta_changed)
+        doc.undo_stack.indexChanged.disconnect(self._count_edit)
         if index < self.current or self.current >= len(self.branches):
             self.current = max(0, self.current - 1)
         self._structure_dirty = True
@@ -116,13 +145,25 @@ class Project(QObject):
 
     # ------------------------------------------------------------------ persistence
     def save(self, path: Path):
-        """Write every branch. Layers that are still identical between branches (QImage
-        shares their pixels) are stored once."""
+        """Write every branch to `path`, all on this thread (see `prepare_save` for the
+        background version the window uses)."""
+        self.finish_save(self.prepare_save(path).run())
+
+    def prepare_save(self, path: Path) -> "SaveJob":
+        """Collect what a save needs, quickly, on the UI thread; `SaveJob.run()` then does
+        the slow part (PNG encoding, writing the file) on any thread, and `finish_save`
+        marks the project saved.
+
+        Layers that are still identical between branches (QImage shares their pixels) are
+        stored once. The job holds QImage copies: they share pixels with the layers
+        (copy-on-write), so this is free, and edits made while the job runs get their own
+        pixels instead of changing what is being saved.
+        """
         path = Path(path)
         manifest = {"format": "magical-pillow", "version": FORMAT_VERSION, "name": self.name,
                     "current": self.current, "branches": []}
         written: dict[int, str] = {}    # QImage.cacheKey() -> file in the zip
-        to_encode: list[QImage] = []    # one per file, in file order
+        images: list[QImage] = []       # one per file, in file order
         for doc in self.branches:
             color = doc.canvas_color
             entry = {"name": doc.name, "width": doc.width, "height": doc.height,
@@ -132,28 +173,40 @@ class Project(QObject):
                 key = layer.image.cacheKey()
                 if key not in written:
                     written[key] = f"layers/{len(written):04d}.png"
-                    to_encode.append(layer.image)
+                    images.append(QImage(layer.image))
                 entry["layers"].append({"name": layer.name, "visible": layer.visible,
                                         "opacity": layer.opacity, "x": layer.x, "y": layer.y,
                                         "file": written[key]})
             manifest["branches"].append(entry)
-        # PNG encoding is the slow part (~1 s for a 6000×4000 layer). Qt lets go of
-        # Python's lock while it encodes, so the layers are encoded on several threads at
-        # once. The images are only read, and QImage copies are safe to read from threads.
-        with _pool() as pool:
-            pngs = list(pool.map(_png_bytes, to_encode))
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for name, data in zip(written.values(), pngs):
-                zf.writestr(name, data, compress_type=zipfile.ZIP_STORED)   # PNG is already compressed
-            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
-            zf.writestr("preview.png", _png_bytes(self.doc.composite().scaled(
-                256, 256, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)),
-                compress_type=zipfile.ZIP_STORED)
-        self.path = path
-        self.name = path.stem
-        self._structure_dirty = False
-        for doc in self.branches:
-            doc.undo_stack.setClean()
+        # The preview is drawn by the job too, from a copy of the current branch's state
+        # (a snapshot shares the layer pixels, like the images above).
+        preview = self.doc.snapshot()
+        # Where each branch's history stood, to tell later whether it changed meanwhile.
+        marks = [(doc, doc.undo_stack.index(), _top_command(doc)) for doc in self.branches]
+        return SaveJob(path, manifest, list(written.values()), images, preview, marks,
+                       self._structure_version)
+
+    def finish_save(self, job: "SaveJob"):
+        """Mark the project saved (UI thread, after `job.run()` succeeded).
+
+        Only what is really in the file counts as saved: a branch edited while the job
+        ran stays unsaved, and so does the project if branches changed meanwhile.
+        """
+        self.path = job.path
+        self.name = job.path.stem
+        self.disk_stamp = job.stamp
+        if self._structure_version == job.structure_version:
+            self._structure_dirty = False
+        for doc, index, top in job.marks:
+            if doc.disposed or doc not in self.branches:
+                continue
+            stack = doc.undo_stack
+            if stack.index() == index and _top_command(doc) is top:
+                stack.setClean()
+            else:
+                # Edited during the save: the file has an older state. Forget the old
+                # clean point too, so undoing back to it doesn't claim "saved".
+                stack.resetClean()
         self.meta_changed.emit()
 
     @classmethod
@@ -200,6 +253,7 @@ class Project(QObject):
             project._attach(doc, len(project.branches))
         project.current = max(0, min(int(m.get("current", 0)), len(docs) - 1))
         project.path = path
+        project.disk_stamp = file_stamp(path)
         return project
 
     @classmethod
@@ -211,12 +265,85 @@ class Project(QObject):
                        layers=[Layer(Path(path).stem or "image", img.convertToFormat(WORK_FORMAT))])
         project = cls(Path(path).stem, doc)
         project.path = Path(path)
+        project.disk_stamp = file_stamp(project.path)
         return project
 
     @classmethod
     def new(cls, name: str, width: int, height: int, background: QColor | None = QColor("white")) -> "Project":
         """A canvas filled with `background` (None = transparent) with one empty layer."""
         return cls(name, Document(FIRST_BRANCH, width, height, background))
+
+
+def file_stamp(path) -> tuple | None:
+    """(modification time in ns, size) of a file, or None if it doesn't exist. Changes
+    when any program writes the file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _top_command(doc: Document):
+    """The undo step the branch's current state comes from (None at the start)."""
+    i = doc.undo_stack.index()
+    return doc.undo_stack.command(i - 1) if i > 0 else None
+
+
+class SaveJob:
+    """Everything a save needs, collected by `Project.prepare_save`. `run()` only reads
+    its own copies, so it can run on a worker thread while the user keeps editing."""
+
+    def __init__(self, path: Path, manifest: dict, files: list[str], images: list[QImage], preview,
+                 marks: list, structure_version: int):
+        self.path = path
+        self.manifest = manifest
+        self.files = files                  # file names in the zip, one per image
+        self.images = images
+        self.preview = preview              # DocState of the current branch, for preview.png
+        self.marks = marks                  # (doc, undo index, top command) per branch
+        self.structure_version = structure_version
+        self.stamp: tuple | None = None     # file_stamp() of the written file
+
+    def run(self) -> "SaveJob":
+        """Encode the layers and write the file. The file is written under a temporary
+        name next to the target and then renamed over it, so a crash or a full disk
+        during the save can't leave a broken project file behind."""
+        # PNG encoding is the slow part (~1 s for a 6000×4000 layer). Qt lets go of
+        # Python's lock while it encodes, so the layers are encoded on several threads at
+        # once. The images are only read, and QImage copies are safe to read from threads.
+        with _pool() as pool:
+            pngs = list(pool.map(_png_bytes, self.images))
+        tmp = self.path.with_name(f".{self.path.name}.saving")
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+                for name, data in zip(self.files, pngs):
+                    zf.writestr(name, data, compress_type=zipfile.ZIP_STORED)   # PNG is already compressed
+                zf.writestr("manifest.json", json.dumps(self.manifest, indent=2))
+                zf.writestr("preview.png", _png_bytes(_preview_image(self.preview)),
+                            compress_type=zipfile.ZIP_STORED)
+            os.replace(tmp, self.path)
+            self.stamp = file_stamp(self.path)   # what our own write looks like on disk
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        del pngs
+        self.images = []                    # free the pixels as soon as possible
+        self.preview = None
+        return self
+
+
+def _preview_image(st) -> QImage:
+    """The 256-px preview stored in the file: the branch's visible image, scaled down."""
+    out = QImage(st.width, st.height, WORK_FORMAT)
+    out.fill(st.canvas_color if st.canvas_color is not None else QColor(0, 0, 0, 0))
+    p = QPainter(out)
+    for layer in st.layers:
+        if layer.visible and layer.opacity > 0:
+            p.setOpacity(layer.opacity)
+            p.drawImage(layer.x, layer.y, layer.image)
+    p.end()
+    return out.scaled(256, 256, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
 
 def _pool() -> ThreadPoolExecutor:

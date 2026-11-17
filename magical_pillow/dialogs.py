@@ -1,4 +1,5 @@
-"""Dialogs: New Project, Canvas Properties (canvas size, resize image, canvas color)."""
+"""Dialogs: New Project, Canvas Properties (canvas size, resize image, canvas color),
+Recover Projects (after a crash)."""
 from __future__ import annotations
 
 import math
@@ -7,8 +8,9 @@ from dataclasses import dataclass
 from PySide6.QtCore import QRectF, QSignalBlocker, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QSizePolicy, QSpinBox, QVBoxLayout, QWidget, QColorDialog)
+                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
+                               QVBoxLayout, QWidget, QColorDialog)
 
 from .widgets import ColorButton
 
@@ -413,3 +415,68 @@ class CanvasDialog(QDialog):
 
     def chosen_color(self) -> QColor | None:
         return None if self.transparent.isChecked() else QColor(self.color_btn.color())
+
+
+# ---------------------------------------------------------------------------- crash recovery
+class RecoveryDialog(QDialog):
+    """Shown at start when an earlier run didn't quit normally and left autosaved
+    projects. Lists them with check boxes; the user restores the checked ones, deletes
+    all of them, or decides later (they're offered again next time).
+
+    After exec(): `choice` is "restore", "discard" or "later"; `chosen()` the checked entries.
+    """
+
+    def __init__(self, entries, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Recover Projects")
+        self.entries = list(entries)
+        self.choice = "later"
+        lay = QVBoxLayout(self)
+        n = len(self.entries)
+        msg = QLabel(
+            "Magical Pillow didn't close normally last time. "
+            + ("This project was" if n == 1 else f"These {n} projects were")
+            + " autosaved with changes that weren't saved.\n\n"
+            "Restored projects open as unsaved, under their old file name. "
+            "Their undo history can't be restored. Unchecked projects are kept for next time.")
+        msg.setWordWrap(True)
+        lay.addWidget(msg)
+        self.list = QListWidget()
+        for e in self.entries:
+            item = QListWidgetItem(e.describe())
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.list.addItem(item)
+        self.list.setMinimumWidth(560)
+        lay.addWidget(self.list)
+        buttons = QDialogButtonBox()
+        self.restore_button = buttons.addButton("Restore", QDialogButtonBox.ButtonRole.AcceptRole)
+        discard = buttons.addButton("Delete All", QDialogButtonBox.ButtonRole.DestructiveRole)
+        later = buttons.addButton("Later", QDialogButtonBox.ButtonRole.RejectRole)
+        later.setToolTip("Keep the autosaved copies and ask again next time")
+        self.restore_button.clicked.connect(self._restore)
+        discard.clicked.connect(self._discard)
+        later.clicked.connect(self.reject)
+        self.restore_button.setDefault(True)
+        self.list.itemChanged.connect(self._update)
+        lay.addWidget(buttons)
+
+    def chosen(self):
+        return [e for i, e in enumerate(self.entries)
+                if self.list.item(i).checkState() == Qt.CheckState.Checked]
+
+    def _update(self, *_):
+        self.restore_button.setEnabled(bool(self.chosen()))
+
+    def _restore(self):
+        self.choice = "restore"
+        self.accept()
+
+    def _discard(self):
+        r = QMessageBox.question(self, "Recover Projects",
+                                 "Delete all autosaved copies? This can't be undone.",
+                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                 QMessageBox.StandardButton.No)
+        if r == QMessageBox.StandardButton.Yes:
+            self.choice = "discard"
+            self.accept()

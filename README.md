@@ -67,7 +67,13 @@ Requires Python 3.10+.
 - **Unlimited undo/redo** with a History panel. The history remembers what you did (stroke
   points, filter settings…) instead of copies of the image, so it uses very little memory
 - **Histogram & image stats**
-- Save as `.mpillow` (zip of PNG layers, all branches); export to PNG, JPEG, WebP, BMP, TIFF
+- Save as `.mpillow` (zip of PNG layers, all branches), in the background, so you can keep
+  working; export to PNG, JPEG, WebP, BMP, TIFF
+- Light and dark look, following the system setting
+- **Autosave and crash recovery**: changed projects are copied to a recovery folder every
+  few minutes; after a crash, the next start offers to restore them
+- Unexpected errors are logged and shown with a "Copy error report" button
+- Warns when an open file is changed or deleted by another program
 
 Not implemented yet: Animations, AI tools.
 
