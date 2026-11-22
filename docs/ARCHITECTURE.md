@@ -70,6 +70,10 @@ magical_pillow/
 ├── main_window.py          MainWindow (menus, actions, docks, tabs, file/edit/image ops), ProjectView
 ├── project.py              Project: the branches of one file, .mpillow save/load
 ├── document.py             Document, Layer, undo history (actions + checkpoints)
+├── ops.py                  the pixel operations undo steps are made of (fill, filters, …)
+├── textlayer.py            text layers: TextData (what a text layer is drawn from), layout, drawing
+├── history_io.py           undo history <-> JSON, for saving it in project files
+├── settings.py             Preferences (autosave, undo history), kept with QSettings
 ├── canvas.py               CanvasView: rendering, zoom/pan, all mouse tools
 ├── cursors.py              custom mouse cursors drawn in code (the paint-brush cursor)
 ├── strokes.py              how brush/eraser/line/rect/ellipse strokes are drawn (shared by canvas + undo)
@@ -79,7 +83,8 @@ magical_pillow/
 ├── jobs.py                 background threads/processes for filters and previews
 ├── recovery.py             autosave copies of changed projects, crash recovery
 ├── crashlog.py             unexpected errors: log file + error dialog; hard-crash stack dumps
-├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog, Recover Projects
+├── dialogs.py              New Project dialog (+ presets), Resize/Canvas Size dialog, Recover Projects,
+│                           Preferences
 ├── widgets.py              ColorButton, ParamSliders (auto-built slider + spin box rows), FitTabBar
 └── panels/
     ├── tool_panels.py      left dock panels: Drawing, Filters, Effects,
@@ -97,8 +102,14 @@ app ─► main_window ─► canvas ─► document ─► imageops ◄─ effe
                   ├─► project ───────┤
                   ├─► dialogs        ▲
                   ├─► panels/* ──────┘ (panels import imageops/tools/widgets, never main_window)
+                  ├─► ops ─► document, imageops, effects, jobs, textlayer (imported late)
                   └─► tools
+project ─► history_io ─► ops, document, textlayer   (imported inside the functions that need them)
+document ─► textlayer    canvas ─► dialogs (confirm_pixels), textlayer
 ```
+
+`document.py` doesn't import `ops.py`: it only has the registry (`PIXEL_OPS`), and `ops.py`
+fills it when it is imported (the main window and `history_io` import it).
 
 Panels receive the `MainWindow` instance as a constructor argument (`win`) instead of
 importing it — that avoids circular imports.
@@ -118,6 +129,7 @@ class Layer:
     opacity: float = 1.0
     x: int = 0          # where the image's top-left corner is on the canvas
     y: int = 0
+    text: TextData | None = None   # set for a text layer (below)
     rect                # property: QRect(x, y, width, height) in canvas coordinates
 ```
 
@@ -157,6 +169,56 @@ All layer images use **`ARGB32_Premultiplied`** (`imageops.WORK_FORMAT`) because
 the fastest format for `QPainter` to draw with. Anything coming in (opened files,
 Pillow results, clipboard) is converted to it.
 
+### Text layers (`textlayer.py`)
+
+The Text tool doesn't paint on the active layer: each click adds a **text layer**
+(`Document.add_text_layer`), a normal `Layer` whose `text` is a `TextData`. A text
+layer's image is **never painted on**; it is always drawn again from its `TextData` by
+`render_text_layer(layer, canvas)` (a new image covering the canvas and the text). That
+is what keeps the text editable.
+
+`TextData` is a frozen dataclass (layers and checkpoints share one; a change makes a new
+one) holding:
+- the settings the Text panel edits: text, font family, size, bold/italic/underline,
+  color, background color, plus antialias;
+- `path`: the text as a vector outline, made **once** when the text is placed or edited
+  (the font engine can give slightly different glyphs on a later call, and replay must
+  give the same pixels), in the text's own coordinates (text box top left at 0, 0);
+- `bg_rect`: the background box, in the same coordinates;
+- `matrix`: six numbers (a `QTransform`) placing the text on the canvas.
+
+Moving the layer and the canvas operations only change `matrix`, then draw the layer
+again: the Move tool records `"offset_text"` instead of `"offset_layer"`; rotate, flip,
+Canvas Size, Crop and Resize Image map it in `_transform` (each `fn` handles text layers
+itself; `_transform` then calls `render_text_layer` instead of `cover`). So text stays
+sharp when the image is scaled and stays editable after a rotation. Exact undo works
+while `matrix` holds whole numbers (`TextData.exact()`): moving or rotating by 90° there
+and back gives the same numbers again. After a scale it may have fractions, so the undo
+functions return `False` *before changing anything*, and `FnAction.revert()` then falls
+back to replaying.
+
+Editing: the **Text panel** watches the active layer (`layers_changed`). When it is a
+text layer, it loads that layer's settings into `ToolState` (and says "Editing the text
+layer …"), and any later change of those settings calls `doc.edit_text(index, data)`.
+Typing gives one change per key; `FnAction.id()`/`mergeWith()` merge consecutive
+`"edit_text"` steps on the same layer into one "Edit text" step (like opacity). A layer
+whose name is still its text's first line (`text_layer_name`) is renamed with the text.
+Selecting a text layer in the Layers panel opens the Text panel. In the Layers panel
+text layers have no thumbnail and a thinner row (`TEXT_ROLE`, `TEXT_ROW_H`): the name
+already shows the text. Pen settings that aren't
+text settings (pen color, antialias) don't edit the layer.
+
+Changing the pixels of a text layer (brush/shape strokes, Fill tool, Clear, Cut, Fill
+with Pen Color, Flip/Rotate Layer, filters and effects) first calls
+`dialogs.confirm_pixels(parent, doc)`: on a text layer it asks to convert it, and on Yes
+records `doc.rasterize_layer(index)` ("Convert text to pixels": `text = None`, pixels
+unchanged; its exact undo puts the `TextData` back). Layer → Convert Text to Pixels does
+the same without asking. A stroke is not started after the question (the dialog took
+the mouse release); the next press draws. Merge Down and Flatten always give pixels.
+
+Cost: each edit draws the whole layer again (it covers the canvas): one keystroke on a
+6000×4000 canvas takes ~45 ms.
+
 ### QImage is copy-on-write — this matters a lot
 
 `QImage(other)` does **not** copy pixels; both objects share the same buffer until one of
@@ -184,21 +246,25 @@ The code relies on this everywhere:
 - **`work_rect()`** — the selection if there is one, otherwise the whole image. Every
   "apply something" operation uses this, which is why filters/fill/clear automatically
   respect the selection.
-- **`apply_to_layer(fn, text, index=None, rect=None, inverse=None)`** — the workhorse for
-  pixel edits. It records an undo step that copies `rect` out of the layer, calls
-  `fn(region) -> QImage` and pastes the result back. Filters, effects, text, fill, clear,
-  flip-layer all use it. **`fn` is stored and run again** when undo has to rebuild a
-  state, so it must give the same result every time — capture settings by value, not
-  by reading `self.tools` when it runs (random effects take a `seed`). `inverse`
-  (optional) exactly undoes `fn`, e.g. a flip is its own inverse.
+- **`apply_op(kind, params, text, index=None, rect=None)`** — the workhorse for pixel
+  edits. It records an undo step that copies `rect` out of the layer, runs the pixel
+  operation `kind` from `PIXEL_OPS` (see `ops.py`: `"filter"`, `"flood_fill"`, `"text"` (only
+  in old histories: the Text tool makes text layers now),
+  `"clear"`, `"fill_color"`, `"flip"`, `"rotate180"`) with `params`, and pastes the result
+  back. The step stores **only the name and the parameters**, never a function, so it
+  can be saved in the project file (see "Saved undo history"). The operation runs again
+  when undo has to rebuild a state, so it must give the same result every time: pass
+  settings as values (copies), never read `self.tools` when it runs (random effects
+  take a `seed`). A factory can also return an exact inverse (a flip is its own).
+  `apply_result(kind, params, …)` is the same for a result computed in the background.
 - **Layer operations** — `add_layer` (optionally an image at a position), `delete_layer`,
   `duplicate_layer`, `move_layer` (up/down in the list), `offset_layer` (Move tool),
   `merge_down` (the result covers both layers) and `flatten` (cut to the canvas) each
-  record an `FnAction` with a `do(doc)` function and, when one exists, an exact
-  `undo(doc)` function.
+  record an `FnAction`: the name of a function pair in `STRUCT_OPS` (`do(doc, params)` and,
+  when one exists, an exact `undo(doc, params)`) plus its parameters.
 - **Canvas operations** — `set_canvas_color`, `resize_canvas` (anchor), `crop`, `scale`,
-  `rotate`, `flip`. All go through `_transform_all(fn, …)`, where `fn(layer, w, h)`
-  changes one layer's image *and* position. Rotate/flip move each layer around the canvas
+  `rotate`, `flip`. Each is an `FnAction` too; they go through `_transform(doc, fn, size)`,
+  where `fn(layer, w, h)` changes one layer's image *and* position. Rotate/flip move each layer around the canvas
   (e.g. 90° clockwise: `x' = h - y - layer_h, y' = x`) and are exactly reversible. Canvas
   Size and Crop only move layers and change the size, so making the canvas smaller is
   exactly reversible; making it bigger may grow layers (`cover`) and is undone by replay.
@@ -213,7 +279,7 @@ The code relies on this everywhere:
   canvas rectangle; a key that changes when its pixels or position change (background
   filters and previews check it before using a result).
 - **`set_preview(index, image)`** — temporarily *displays* a different image for one layer
-  without changing it. The Filters/Effects panels use this for their preview; `apply_to_layer` and
+  without changing it. The Filters/Effects panels use this for their preview; new steps and
   undo clear it.
 - **`dispose()`** — called when a project tab closes, see [section 11](#11-memory-management-read-this-before-adding-signals).
 
@@ -231,10 +297,14 @@ produced:
 
 | Action (`document.py`) | Used for | What it stores |
 |---|---|---|
-| `StrokeAction` | brush, eraser, line, rectangle, ellipse | layer index, the mouse points, the pen/fill style, the clip rectangle |
-| `PixelsAction` | filters, effects, fill, text, clear, flip layer… | layer index, rectangle, the function to run (with its settings baked in) |
-| `FnAction` | add/delete/duplicate/move/merge layers, flatten, rotate, flip, resize, crop | a `do(doc)` function and, if possible, an exact `undo(doc)` |
+| `StrokeAction` | brush, eraser, line, rectangle, ellipse | layer index, the mouse points, the pen/fill style, the rectangle it may paint in |
+| `PixelsAction` | filters, effects, fill, clear, flip layer… | layer index, rectangle, the name of a pixel operation (`ops.py`) and its parameters |
+| `FnAction` | add/delete/duplicate/move/merge layers, flatten, canvas color, rotate, flip, resize, crop, text layers (add, edit, move, convert to pixels) | the name of a `STRUCT_OPS` entry and its parameters |
 | `LayerPropsAction` | rename, visibility, opacity | old/new values; consecutive opacity changes **merge** (`id()` + `mergeWith()`) |
+
+No action holds a function or a closure: each one can describe itself with plain values
+(`Action.recipe()`) and be made again from that (`action_from_recipe`). That is what
+lets the history be saved in a file.
 
 The only images actions keep are ones that can't be recreated: a pasted or imported
 picture (`FnAction` for "Add layer" holds it).
@@ -275,8 +345,15 @@ document rebuilds the earlier state instead:
   256 MB was only ~3 photo checkpoints at 6000×4000, so undoing past them re-ran slow
   filters (1.4 → 5.6 s per step); now each step back costs ~0.25 s (one decompression).
   Setting `CHECKPOINT_BUDGET` to a number of bytes overrides it (for a future
-  Preferences dialog).
+  Preferences setting).
   `Document.history_memory()` reports how much the history holds.
+- **Checkpoints made while replaying.** When a rebuild replays more than
+  `CHECKPOINT_COST` seconds of steps, `_materialize` keeps a snapshot (free, shared
+  pixels) as the checkpoint of the step where that happened, if it has none. A history
+  loaded from a file has only the first checkpoint, and the budget may have dropped
+  some; without this, undoing step by step would replay from the start every time.
+  The new checkpoints count against the budget (`_trim_checkpoints()` over the whole
+  stack) and get compressed like the others.
 
 ### Lazy rebuilding
 
@@ -307,7 +384,7 @@ Any new step clears both (`_prepare_push`): the redo steps are gone, and a merge
 
 - **Deterministic.** `apply()` must produce exactly the same pixels every time, or later
   states drift. That's why strokes are drawn by `strokes.py` both live and on replay,
-  why text is turned into a vector outline once when it's placed and the step stores that
+  why text is turned into a vector outline once when it's placed or edited and the step stores that
   outline (the font engine and Qt's glyph cache can give slightly different edges on a
   later call), and why `add_noise` takes a `seed`.
 - **Refer to layers by index.** Rebuilding creates new `Layer` objects, so actions must
@@ -317,6 +394,57 @@ Any new step clears both (`_prepare_push`): the redo steps are gone, and a merge
 - The active layer and the selection aren't undo steps; a rebuild keeps the current ones
   unless the number of layers or the image size changed.
 - "Unsaved changes" is just `not undo_stack.isClean()`; saving calls `setClean()`.
+- **Describable.** Store the step's parameters as plain values (numbers, strings, lists,
+  dicts, QColor, QRect, QPointF, QPen, QPainterPath, QImage) and give the action a
+  `fields()` for `recipe()`, plus a case in `action_from_recipe`. A new pixel operation
+  is a factory in `ops.py` (`@pixel_op("name")`), a new layer operation a pair in
+  `STRUCT_OPS`. Renaming an operation breaks the histories already saved under the old
+  name (they then open without history, see below).
+
+### Saved undo history (`history_io.py`)
+
+With **Save the undo history in project files** on (Preferences, on by default), a
+`.mpillow` file also holds each branch's history, so undo works after opening it again.
+Autosave copies do the same (their own setting), so a project restored after a crash
+keeps its history.
+
+What is saved, per branch, in `history/NNNN.json`: the state **before the first step**
+(size, canvas color, selection, layers as PNG files next to the normal ones; it is the
+first checkpoint, which is never dropped), every step's recipe (also the redo steps),
+the current index and the clean ("saved") index. The layers in the manifest are still
+the current state, so older versions of the app (and loading without the history) just
+ignore the history.
+
+- **Values in JSON.** `history_io.encode` writes plain JSON plus tagged values:
+  `{"$rect": [x, y, w, h]}`, `{"$pointf": …}`, `{"$color": "#aarrggbb"}`,
+  `{"$tuple": …}`, `{"$image": "layers/0007.png"}` (a pasted picture), and
+  `{"$qt": "QPen", "data": base64}` for QPen, QPainterPath and colors that aren't plain
+  8-bit RGB. The `$qt` ones go through `QDataStream` (fixed to `Qt_6_0`), Qt's own binary
+  form, so they come back bit for bit: dash patterns, text outlines, float pen widths.
+  Brush points are stored flat (`[x0, y0, x1, y1, …]`). Python floats survive JSON exactly.
+- **Pictures** go through the same "write each `QImage` once" table as the layers, so a
+  base layer that is still the current one isn't stored twice. A checkpoint layer that
+  was compressed (`DocState.packed`) is passed as the packed tuple and decompressed by
+  `SaveJob.run` on the worker thread.
+- **Loading** (`Project.load` → `_load_history` → `decode_history` →
+  `Document.load_history`) never runs a step: the document already has the current layers.
+  The steps are pushed with `doc._restoring` set, which makes `Action.redo()`/`undo()`
+  only note their position (and turns off opacity merging), then the stack is moved to
+  the clean index (`setClean()`) and the current index without touching pixels. The
+  first undo then replays from the saved base, and leaves checkpoints on the way (above).
+- **Clean index.** Save stores the index it saves at. An autosave copy stores the stack's
+  own `cleanIndex()` (where the user's real file is), so a restored project shows as
+  saved only at the step that really is in that file.
+- **When it fails** (an unknown operation, a missing picture, a file from a newer version),
+  the branch opens **without** history and the user gets a warning
+  (`Project.load_warnings`, shown by `MainWindow._show_load_warnings`); the pixels come
+  from the layers and are fine. A step that can't be written makes the save go on
+  without that branch's history (`SaveJob.warnings`, shown in the status bar).
+- **Cost.** The file grows by the base state's layers (often a whole extra copy of the
+  image) and a little JSON. A 4000×2252 photo with 4 filters and 4 filled layers:
+  5.4 → 15.3 MB, background write 0.35 → 0.56 s, load 0.13 → 0.18 s. The first undo after
+  loading replays from the base (1.7 s there, with Oil Painting in it); the next ones
+  took 0–200 ms thanks to the replay checkpoints.
 
 ---
 
@@ -348,7 +476,8 @@ re-fits whenever the window is resized.
    canvas is drawn. Smooth scaling is used only when zoomed out; zoomed in stays
    pixel-sharp.
 3. Pixel grid at ≥ 800 % (toggle in Utility panel).
-4. Text-tool preview (semi-transparent text following the mouse).
+4. Text-tool preview (semi-transparent text following the mouse; laid out once per
+   settings and only moved, `_preview_text`).
 5. The canvas border: a dark line with a light line outside it, so the edge of the image
    shows on light and dark themes and around a transparent canvas.
 6. Selection "marching ants" (animated by a 150 ms timer) and the round brush cursor.
@@ -369,8 +498,8 @@ tip on the hotspot and painted in the pen color. It is cached per color, because
 | brush, eraser, line, rect, ellipse | starts a **stroke** (below) |
 | select | remembers the start point; release sets `doc.selection` (a click deselects) |
 | picker | reads the composite pixel → `tools.color` |
-| fill | `imageops.flood_fill` on the layer region via `doc.apply_to_layer` |
-| text | stamps `tools.text` at the click via `doc.apply_to_layer` |
+| fill | `imageops.flood_fill` on the layer region via `doc.apply_op("flood_fill", …)` |
+| text | adds a text layer with `tools.text` at the click (`doc.add_text_layer`; the outline is made once, here) |
 | move | drags the active layer: changes its `x, y` directly as a preview (like a stroke changes its image), then puts it back and records `doc.offset_layer(dx, dy)` on release. Arrow keys nudge 1 px (Shift: 10 px); Esc cancels a drag |
 | pan (or Space / middle button) | drags `offset` |
 
@@ -820,7 +949,8 @@ Notes on the Special Stylization group:
 - Tilt-Shift: like Bokeh (two blur levels in linear light on a smaller copy) but the
   sharp area is a band at an angle; then more saturation and an S-curve.
 
-They're applied via `MainWindow.run_pil_op(fn, name, params)`, which runs the filter **in
+They're applied via `MainWindow.run_pil_op(fn, name, params)` (`name` must be the name `fn`
+is registered under: the undo step stores the name, see `ops.py` "filter"), which runs the filter **in
 the background** (see "Background work" below) and then records it with
 `doc.apply_result` (so: undoable and selection-aware). The undo history re-runs filters
 when it rebuilds a state, so a filter must be deterministic: if it uses randomness, give
@@ -982,7 +1112,8 @@ close them. **Everything starts closed** (including the Text dock).
 `_Panel` is the shared base: a scroll area with the big bold title.
 
 **Bottom dock**: `TextPanel` — font, size, B/I/U, color, background color (right-click
-clears it) and the text itself; all stored in `ToolState`.
+clears it) and the text itself; all stored in `ToolState`. When the active layer is a
+text layer, it shows and edits that layer (see [Text layers](#text-layers-textlayerpy)).
 
 **Right dock**:
 
@@ -1030,6 +1161,14 @@ should take its colors from the palette (`option.palette` in delegates) so it wo
 both themes; the layer eye, for example, is drawn by hand in the row's text color. Test
 scripts that don't call `theme.apply_theme(app)` get the platform's default look.
 
+**Preferences** (`dialogs.PreferencesDialog`, Edit → Preferences…, Ctrl+,): autosave on/off,
+its minutes and number of edits, and whether the undo history goes into project files
+and into autosave copies. `settings.Preferences` is a dataclass that reads and writes
+them with `QSettings` (group `preferences/`; on Linux in
+`~/.config/Vikonad/Magical Pillow.conf`). The window reads them once (`MainWindow.prefs`)
+and `apply_preferences()` applies a change at once. Test scripts that open the dialog
+should point `XDG_CONFIG_HOME` somewhere else, or they change the user's settings.
+
 **Canvas Properties** (`dialogs.CanvasDialog`): width, height, keep aspect ratio,
 "Scale the image" (on = `doc.scale`, i.e. Resize Image; off = `doc.resize_canvas` with the
 anchor, i.e. Canvas Size) and the fill color (Transparent or a color). Image → Resize
@@ -1046,11 +1185,14 @@ Editing the width/height spin boxes switches the resolution combo to "Custom".
 **`.mpillow` file** = a normal **zip** file you can open with any archive tool:
 
 ```
-manifest.json        {"format": "magical-pillow", "version": 3, "name", "current",
+manifest.json        {"format": "magical-pillow", "version": 5, "name", "current",
                       "branches": [{"name", "width", "height", "canvas_color", "active",
-                                    "layers": [{"name", "visible", "opacity", "x", "y", "file"}, …]}, …]}
+                                    "layers": [{"name", "visible", "opacity", "x", "y", "file",
+                                                "text": {…}   (text layers only)}, …],
+                                    "history": "history/0000.json"   (optional)}, …]}
 layers/0000.png      a layer image (its own size, with alpha), bottom layer first
-layers/0001.png      …
+layers/0001.png      …   (also the pictures the saved histories need)
+history/0000.json    a branch's undo history (version 4; see "Saved undo history")
 preview.png          256-px thumbnail of the current branch, flattened
 ```
 
@@ -1080,7 +1222,12 @@ with 11 layers: save 35 s → 2.6 s, load 4.4 s → 1.1 s. `load()` also reads v
 `"branches"`: one image, which becomes the branch "main") and version 2 files (no
 `canvas_color`, `x`, `y`: transparent canvas, layers at 0, 0). Before version 3 the bottom
 layer was a pixel layer named "canvas"; loading renames it "background" so it isn't
-confused with the canvas row. `canvas_color` is `"#AARRGGBB"` or `null`.
+confused with the canvas row. `canvas_color` is `"#AARRGGBB"` or `null`. Version 4 only
+adds the optional `"history"` per branch; versions 1–3 have none and open with an empty
+history. Version 5 adds `"text"` to text layers (`TextData.to_dict()` through
+`history_io.encode`, so the outline is a `$qt` QPainterPath); the saved history's base
+state writes layers the same way (`history_io.layer_entry` / `layer_from_entry`). The
+layer's pixels are still saved, so an older version opens a text layer as a normal one.
 `Project.from_image()` opens a regular image as a transparent canvas of the image's size
 with the image as one layer (named after the file). Export (File → Export) flattens with `composite()` and
 adds a white background for formats without transparency (JPEG, BMP).
@@ -1102,8 +1249,10 @@ app's data folder (`QStandardPaths.AppLocalDataLocation`/recovery; on Linux
   only counts once its description exists.
 - **When**: `MainWindow._autosave_tick` runs every `AUTOSAVE_CHECK_MS` (30 s). A project
   is copied if it changed since its last copy (`Project.edit_count`, which counts every
-  undo-stack move in any branch and every branch change) and either `AUTOSAVE_SECONDS`
-  (180) passed or `AUTOSAVE_EDITS` (25) edits were made. Not while a stroke is half drawn
+  undo-stack move in any branch and every branch change) and either the Preferences'
+  minutes (default 3, `AUTOSAVE_SECONDS`) passed or its number of edits (default 25,
+  `AUTOSAVE_EDITS`) were made. Autosave can be turned off in Preferences
+  (`apply_preferences` stops the timer; copies already written stay until saved/closed). Not while a stroke is half drawn
   (`CanvasView.stroking`) or a save of that project runs. Autosave never changes the
   project's path, name or unsaved state.
 - **Copies are deleted** when the project is saved (and clean), undone back to its saved
@@ -1116,8 +1265,8 @@ app's data folder (`QStandardPaths.AppLocalDataLocation`/recovery; on Linux
   **Delete All** (asks first) or **Later** (keep everything, ask next time).
   `MainWindow.restore` loads each copy, gives it back its name and original path, marks
   it unsaved (`_structure_dirty`), and moves the copy into this app's own folder, so it
-  stays safe until the user saves. Undo history isn't in `.mpillow` files, so a restored
-  project starts with an empty history.
+  stays safe until the user saves. The copy keeps the undo history (unless "Keep the
+  undo history in autosaved copies" is off), so the user can undo as before the crash.
 - Test scripts don't call `start_autosave`, so they never write to the real folder;
   `recovery.ROOT` points it somewhere else.
 
@@ -1219,9 +1368,12 @@ the background. Check that it is fast on a big image and doesn't stall the UI (s
 ```python
 A("sharpen_more", "Sharpen &More", lambda: self.run_pil_op(imageops.sharpen, "Sharpen", {}), "Ctrl+Shift+H")
 ```
-then add `"sharpen_more"` to a list in `_build_menus()`. Use `self.doc.apply_to_layer(fn, "…")`
-for pixels, or `self.doc.transform_all(fn, "…")` for every layer at once. If it changes the
-layer list, add a method to `Document` that pushes an `FnAction` (see `merge_down`).
+then add `"sharpen_more"` to a list in `_build_menus()`. For other pixel changes, add a
+factory to `ops.py` (`@pixel_op("my_op")`, returning `(fn, inverse_or_None)`) and call
+`self.doc.apply_op("my_op", {…plain values…}, "…")`. If it changes the layer list or every
+layer, add a `do`/`undo` pair to `STRUCT_OPS` and a `Document` method that calls
+`self._struct("my_op", "…", **params)` (see `merge_down`). Either way the step can be
+saved with the history.
 
 **A new tool** — add it to `TOOLS` in `tools.py` (button + shortcut appear automatically),
 then handle it in `CanvasView.mousePressEvent` (and Move/Release if it drags). If it draws a

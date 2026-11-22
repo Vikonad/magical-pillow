@@ -137,11 +137,3 @@ class ToolState(QObject):
         if len(vals) % 2:
             vals = vals * 2
         return vals
-
-    def make_font(self) -> QFont:
-        f = QFont(self.font_family)
-        f.setPixelSize(max(1, int(self.font_size)))
-        f.setBold(self.bold)
-        f.setItalic(self.italic)
-        f.setUnderline(self.underline)
-        return f

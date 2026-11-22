@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import functools
 import gc
 import inspect
 import os
@@ -13,21 +12,22 @@ import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QEventLoop, QFileSystemWatcher, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QPainter, QTransform, QUndoGroup
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QImage, QImageReader, QKeySequence, QUndoGroup
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, QGridLayout, QInputDialog, QLabel,
                                QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QUndoView,
                                QVBoxLayout, QWidget)
 
-from . import crashlog, document, effects, imageops, jobs, recovery
+from . import crashlog, document, effects, imageops, jobs, ops, recovery
 from .canvas import CanvasView
-from .dialogs import CanvasDialog, NewProjectDialog
-from .document import Document, Layer, new_image
+from .dialogs import CanvasDialog, NewProjectDialog, PreferencesDialog, confirm_pixels
+from .document import Document, Layer
 from .panels.branches_panel import BranchesPanel
 from .panels.info_panels import AnalysisPanel
 from .panels.layers_panel import LayersPanel
 from .panels.text_panel import TextPanel
 from .panels.tool_panels import DrawingPanel, EffectsPanel, FiltersPanel, TransformPanel, UtilityPanel
 from .project import FIRST_BRANCH, PROJECT_EXT, Project, file_stamp
+from .settings import Preferences
 from .tools import TOOL_PANEL, TOOLS, ToolState
 from .widgets import FitTabBar
 
@@ -63,13 +63,6 @@ def release_memory():
             ctypes.CDLL("libc.so.6").malloc_trim(0)
         except (OSError, AttributeError):
             pass
-
-
-def flip(img, horizontal: bool):
-    orient = Qt.Orientation.Horizontal if horizontal else Qt.Orientation.Vertical
-    if hasattr(img, "flipped"):
-        return img.flipped(orient)
-    return img.mirrored(horizontal, not horizontal)
 
 
 class ProjectView(QStackedWidget):
@@ -135,6 +128,7 @@ class MainWindow(QMainWindow):
         self.preview_lane.busy_changed.connect(self._lanes_busy_changed)
         self.save_lane.busy_changed.connect(self._lanes_busy_changed)
         self._release_pending = False             # see _release_memory_soon
+        self.prefs = Preferences.load()          # Edit → Preferences (settings.py)
         # Autosave (recovery.py). Off until start_autosave() gives it a recovery folder:
         # app.main() does that; test scripts don't, so they never write there.
         self.recovery: recovery.Session | None = None
@@ -209,6 +203,7 @@ class MainWindow(QMainWindow):
         A("paste", "&Paste as New Layer", self.paste, SK.Paste, needs_doc=False)
         A("clear", "C&lear", self.clear, SK.Delete)
         A("fill_selection", "&Fill with Pen Color", self.fill_selection, "Alt+Backspace")
+        A("preferences", "Pre&ferences…", self.preferences, "Ctrl+,", needs_doc=False)
         # Select
         A("select_all", "Select &All", lambda: self.doc.set_selection(self.doc.rect), SK.SelectAll)
         A("deselect", "&Deselect", lambda: self.doc.set_selection(None), "Ctrl+Shift+A")
@@ -238,8 +233,9 @@ class MainWindow(QMainWindow):
         A("merge_down", "&Merge Down", lambda: self.doc.merge_down(), "Ctrl+Shift+M")
         A("flip_layer_h", "Flip Layer Horizontally", lambda: self._flip_layer(True))
         A("flip_layer_v", "Flip Layer Vertically", lambda: self._flip_layer(False))
-        A("rotate_layer_180", "Rotate Layer 180°",
-          lambda: self.doc.apply_to_layer(_rotate180, "Rotate layer", inverse=_rotate180))
+        A("rotate_layer_180", "Rotate Layer 180°", self._rotate_layer_180)
+        A("rasterize_layer", "Convert Text to &Pixels", self.rasterize_layer,
+          tip="Turn the selected text layer into a normal layer you can paint on")
         # Branch
         A("new_branch", "&New Branch…", self.new_branch, "Ctrl+Shift+B",
           tip="Make a copy of this branch to try a variation (e.g. another size)")
@@ -388,7 +384,8 @@ class MainWindow(QMainWindow):
 
         menu("&File", ["new_project", "open", None, "save", "save_as", "export", None, "import_layer", None,
                        "close_tab", "quit"])
-        menu("&Edit", ["undo", "redo", None, "cut", "copy", "copy_merged", "paste", "clear", "fill_selection"])
+        menu("&Edit", ["undo", "redo", None, "cut", "copy", "copy_merged", "paste", "clear", "fill_selection",
+                       None, "preferences"])
         menu("&Select", ["select_all", "deselect"])
         view = menu("&View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_100", None])
         for d, label in ((self.left_dock, "Tools Panel"), (self.right_dock, "Layers Panel"), (self.text_dock, "Text Panel")):
@@ -398,7 +395,8 @@ class MainWindow(QMainWindow):
         menu("&Image", ["canvas_properties", "resize_image", "canvas_size", "crop", None, "rotate_cw", "rotate_ccw", "rotate_180",
                         "flip_image_h", "flip_image_v", None, "flatten"])
         menu("&Layer", ["new_layer", "duplicate_layer", "delete_layer", None, "layer_up", "layer_down",
-                        "merge_down", None, "flip_layer_h", "flip_layer_v", "rotate_layer_180"])
+                        "merge_down", None, "flip_layer_h", "flip_layer_v", "rotate_layer_180", None,
+                        "rasterize_layer"])
         self.branch_menu = menu("&Branch", ["new_branch", "rename_branch", "delete_branch"])
         self.branch_menu.aboutToShow.connect(self._fill_branch_menu)
         self._branch_switch_actions: list[QAction] = []
@@ -763,10 +761,18 @@ class MainWindow(QMainWindow):
     def _load(self, path: Path) -> Project | None:
         """Read a project or image file; shows an error and returns None if that fails."""
         try:
-            return Project.load(path) if path.suffix.lower() == PROJECT_EXT else Project.from_image(path)
+            project = Project.load(path) if path.suffix.lower() == PROJECT_EXT else Project.from_image(path)
         except Exception as exc:
             QMessageBox.critical(self, APP_TITLE, f"Could not open {path.name}:\n\n{exc}")
             return None
+        self._show_load_warnings(project, path.name)
+        return project
+
+    def _show_load_warnings(self, project: Project, what: str):
+        """Tell the user about problems that didn't stop a project from opening (e.g. an
+        undo history that couldn't be read)."""
+        if project.load_warnings:
+            QMessageBox.warning(self, APP_TITLE, f"{what} was opened, but:\n\n" + "\n\n".join(project.load_warnings))
 
     def save(self, wait: bool = False) -> bool:
         """Save the current project (asks for a name the first time). The writing happens
@@ -805,7 +811,7 @@ class MainWindow(QMainWindow):
         if not self._may_overwrite(project, path):
             return False
         try:
-            job = project.prepare_save(path)
+            job = project.prepare_save(path, history=self.prefs.history_in_files)
         except Exception as exc:
             QMessageBox.critical(self, APP_TITLE, f"Could not save:\n\n{exc}")
             return False
@@ -816,7 +822,10 @@ class MainWindow(QMainWindow):
             project.saves_running -= 1
             project.finish_save(job)
             outcome["ok"] = True
-            self.statusBar().showMessage(f"Saved {job.path}", 4000)
+            if job.warnings:
+                self.statusBar().showMessage(f"Saved {job.path}. " + " ".join(job.warnings), 10000)
+            else:
+                self.statusBar().showMessage(f"Saved {job.path}", 4000)
             if self.recovery is not None and not project.is_dirty:
                 self.recovery.remove(project)
             self._watch_files()
@@ -903,15 +912,17 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Copied {rect.width()} × {rect.height()}", 2500)
 
     def cut(self):
-        self.copy()
-        self.clear("Cut")
+        if confirm_pixels(self, self.doc):
+            self.copy()
+            self.clear("Cut")
 
     def clear(self, text="Clear"):
-        self.doc.apply_to_layer(lambda r: new_image(r.width(), r.height()), text)
+        if confirm_pixels(self, self.doc):
+            self.doc.apply_op("clear", {}, text)
 
     def fill_selection(self):
-        c = QColor(self.tools.paint_color())
-        self.doc.apply_to_layer(lambda r: _filled(r, c), "Fill selection")
+        if confirm_pixels(self, self.doc):
+            self.doc.apply_op("fill_color", {"color": QColor(self.tools.paint_color())}, "Fill selection")
 
     def paste(self):
         img = QGuiApplication.clipboard().image()
@@ -963,8 +974,18 @@ class MainWindow(QMainWindow):
         self.doc.flip(horizontal)
 
     def _flip_layer(self, horizontal: bool):
-        fn = lambda region: flip(region, horizontal)
-        self.doc.apply_to_layer(fn, "Flip layer", inverse=fn)
+        if confirm_pixels(self, self.doc):
+            self.doc.apply_op("flip", {"horizontal": horizontal}, "Flip layer")
+
+    def _rotate_layer_180(self):
+        if confirm_pixels(self, self.doc):
+            self.doc.apply_op("rotate180", {}, "Rotate layer")
+
+    def rasterize_layer(self):
+        if self.doc.active_layer.text is None:
+            self.statusBar().showMessage("The selected layer is not a text layer.", 3000)
+        else:
+            self.doc.rasterize_layer(self.doc.active)
 
     # ================================================================== filters
     def run_pil_op(self, fn, name: str, params: dict):
@@ -973,18 +994,21 @@ class MainWindow(QMainWindow):
         The work runs on a background thread (see jobs.py), so the UI stays smooth; the
         undo step is added when it's done.
         """
-        if self.doc is None:
+        if self.doc is None or not confirm_pixels(self, self.doc):
             return
         params = dict(params)   # the history re-runs this later with the same settings
         if "seed" in inspect.signature(fn).parameters and params.get("seed") is None:
             params["seed"] = random.getrandbits(32)   # random effects must repeat exactly
-        # The same function runs in the background now and on the UI thread when the
-        # history replays, so both give the same pixels.
-        op = functools.partial(jobs.run_op, fn, params=params)
+        if ops.filter_function(name) is not fn:
+            raise ValueError(f"{name} is not the registered filter of that name")
+        # The undo step stores the filter's name and settings (ops.py "filter"); the same
+        # function runs in the background now and on the UI thread when the history
+        # replays, so both give the same pixels.
+        recipe = {"name": name, "params": params}
         doc = self.doc
-        self._start_apply(doc, op, name, doc.active, doc.work_rect())
+        self._start_apply(doc, recipe, name, doc.active, doc.work_rect())
 
-    def _start_apply(self, doc, op, name: str, index: int, rect):
+    def _start_apply(self, doc, recipe: dict, name: str, index: int, rect):
         """Run `op` on layer `index` of `doc` in the background, then record it.
 
         If the layer's pixels changed while it ran (the user kept drawing, undid, …), the
@@ -998,6 +1022,7 @@ class MainWindow(QMainWindow):
         key = doc.layer_key(index)
         rect = QRect(rect)                        # canvas coordinates
         local = rect.translated(-layer.x, -layer.y)
+        op, _inverse = document.make_pixel_op("filter", recipe)
 
         def work():                               # worker thread
             t = time.perf_counter()
@@ -1006,10 +1031,10 @@ class MainWindow(QMainWindow):
 
         def done(res):                            # UI thread
             out, seconds = res
-            if doc.apply_result(op, name, index, rect, key, out, seconds):
+            if doc.apply_result("filter", recipe, name, index, rect, key, out, seconds):
                 self.statusBar().showMessage(f"Applied {name}", 2500)
             elif not doc.disposed:
-                self._start_apply(doc, op, name, index, rect)
+                self._start_apply(doc, recipe, name, index, rect)
 
         def failed(exc):
             QMessageBox.critical(self, APP_TITLE, f"{name} failed:\n\n{exc}")
@@ -1118,15 +1143,33 @@ class MainWindow(QMainWindow):
 
     # ================================================================== autosave
     def start_autosave(self, session: "recovery.Session"):
-        """Autosave changed projects into `session`'s folder from now on (see recovery.py)."""
+        """Autosave changed projects into `session`'s folder from now on (see recovery.py),
+        if autosave is on in Preferences."""
         self.recovery = session
-        self._autosave_timer.start()
+        self.apply_preferences()
+
+    def apply_preferences(self):
+        """Use `self.prefs` (after start and after the Preferences dialog)."""
+        if self.recovery is not None and self.prefs.autosave:
+            if not self._autosave_timer.isActive():
+                self._autosave_timer.start()
+        else:
+            self._autosave_timer.stop()
+
+    def preferences(self):
+        dlg = PreferencesDialog(self.prefs, self)
+        if dlg.exec():
+            self.prefs = dlg.preferences()
+            self.prefs.save()
+            self.apply_preferences()
 
     def _autosave_tick(self):
         """Every AUTOSAVE_CHECK_MS: autosave each project that changed since its last copy,
-        if AUTOSAVE_SECONDS have passed since that copy or AUTOSAVE_EDITS edits were made."""
-        if self.recovery is None:
+        if the Preferences' minutes have passed since that copy or its number of edits
+        were made."""
+        if self.recovery is None or not self.prefs.autosave:
             return
+        seconds, max_edits = self.prefs.autosave_minutes * 60, self.prefs.autosave_edits
         for view in self._views():
             p = view.project
             if not p.is_dirty:
@@ -1141,7 +1184,7 @@ class MainWindow(QMainWindow):
             canvas = view.currentWidget()
             if canvas is not None and canvas.stroking:
                 continue      # half a stroke: try again next time
-            if recovery.now() - p.last_autosave >= recovery.AUTOSAVE_SECONDS or edits >= recovery.AUTOSAVE_EDITS:
+            if recovery.now() - p.last_autosave >= seconds or edits >= max_edits:
                 self.autosave(p)
 
     def autosave(self, project: Project):
@@ -1152,7 +1195,7 @@ class MainWindow(QMainWindow):
         edits = project.edit_count
         project.last_autosave = recovery.now()   # also when it fails: retry after the interval
         try:
-            job = project.prepare_save(path)
+            job = project.prepare_save(path, history=self.prefs.history_in_autosave, autosave=True)
         except Exception as exc:
             self.statusBar().showMessage(f"Autosave failed: {exc}", 6000)
             return
@@ -1176,14 +1219,15 @@ class MainWindow(QMainWindow):
 
     def restore(self, orphans: "recovery.Orphans", entries: list["recovery.Entry"]):
         """Open autosaved copies left by a crash. Each opens under its original name and
-        file, marked unsaved (its undo history is gone). Its copy moves into this app's
-        recovery folder, so it stays safe until the user saves it."""
+        file, marked unsaved, with its undo history if the copy has one. Its copy moves
+        into this app's recovery folder, so it stays safe until the user saves it."""
         for entry in list(entries):
             try:
                 project = Project.load(entry.file)
             except Exception as exc:
                 QMessageBox.critical(self, APP_TITLE, f"Could not restore “{entry.name}”:\n\n{exc}")
                 continue
+            self._show_load_warnings(project, f"“{entry.name}”")
             project.path = entry.original_path
             project.name = entry.name
             # The file as it is now: the restored copy is newer, so don't call it "changed".
@@ -1254,15 +1298,3 @@ class MainWindow(QMainWindow):
             "<tr><td><b>Shift</b></td><td>Constrain line angle / square shapes</td></tr>"
             "<tr><td><b>Esc</b></td><td>Cancel stroke / deselect</td></tr></table>")
 
-
-def _filled(region, color):
-    out = new_image(region.width(), region.height())
-    p = QPainter(out)
-    p.drawImage(0, 0, region)
-    p.fillRect(out.rect(), color)
-    p.end()
-    return out
-
-
-def _rotate180(region):
-    return region.transformed(QTransform().rotate(180))

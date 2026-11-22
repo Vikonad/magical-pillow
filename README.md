@@ -25,6 +25,9 @@ Requires Python 3.10+.
 - **Layers**: add, delete, duplicate, reorder, rename, hide, opacity, merge down, flatten. Layers can
   be bigger than the canvas: pixels outside it are kept, just not shown, so shrinking the canvas
   loses nothing; move layers with the Move tool (V, arrow keys nudge)
+- **Text layers**: the Text tool puts each text on its own layer. Select it in Layers to change
+  its text, font, size and colors in the Text panel. It stays text when moved, rotated, flipped
+  or resized; painting on it asks to convert it to pixels first (Layer → Convert Text to Pixels)
 - **Tools**: brush, eraser, line, rectangle, ellipse, fill bucket, color picker, text, rectangle select, move, pan
 - Full pen control: width, opacity, dash styles / custom dash pattern, caps, joins, miter limit
 - **Filters** (65), in groups, each with its own settings, Reset and an optional live preview.
@@ -65,13 +68,16 @@ Requires Python 3.10+.
 - **Branches**: keep variations of a design in one project file, e.g. an Instagram post plus
   a reel cover and a YouTube thumbnail made from it, each with its own size, layers and history
 - **Unlimited undo/redo** with a History panel. The history remembers what you did (stroke
-  points, filter settings…) instead of copies of the image, so it uses very little memory
+  points, filter settings…) instead of copies of the image, so it uses very little memory.
+  It is saved in the project file too, so you can still undo after opening it again
+  (optional, Edit → Preferences)
 - **Histogram & image stats**
 - Save as `.mpillow` (zip of PNG layers, all branches), in the background, so you can keep
   working; export to PNG, JPEG, WebP, BMP, TIFF
 - Light and dark look, following the system setting
 - **Autosave and crash recovery**: changed projects are copied to a recovery folder every
-  few minutes; after a crash, the next start offers to restore them
+  few minutes; after a crash, the next start offers to restore them, with their undo
+  history. How often (or not at all) is set in Edit → Preferences
 - Unexpected errors are logged and shown with a "Copy error report" button
 - Warns when an open file is changed or deleted by another program
 

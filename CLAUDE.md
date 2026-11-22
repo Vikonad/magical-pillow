@@ -41,6 +41,10 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=. .venv/bin/python /path/to/test.py
   (`b.undo_stack.setClean()` for each branch and `w.project._structure_dirty = False`),
   otherwise the "Save changes?" dialog blocks forever.
 - Patch `QInputDialog.getText` / `QMessageBox.question` for flows that ask the user.
+- Set `XDG_CONFIG_HOME` to the scratchpad before touching Preferences (`QSettings`),
+  so a test never changes the user's real settings.
+- `processEvents()` outside an event loop doesn't run `deleteLater()`; leak tests must
+  also call `QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)`.
 - Theme icons (Breeze) only load on the real display, not offscreen. For screenshots of
   icons, run on the real Wayland display.
 - Don't `pkill -f <pattern>` with a pattern that also matches your own shell command.
@@ -56,12 +60,19 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=. .venv/bin/python /path/to/test.py
   - random effects take a `seed` parameter (`run_pil_op` fills it in),
   - strokes are drawn by `strokes.py`, shared by the live canvas and the replay,
   - text is converted to a `QPainterPath` once, when placed,
-  - give an exact `inverse` when one exists (flips, 90° rotations), so undo is instant.
-  The replay tests compare every state pixel for pixel; keep them at 0 mismatches.
+  - give an exact `inverse` when one exists (flips, 90° rotations), so undo is instant,
+  - no closures: a step stores an operation name plus plain values (`ops.py` pixel ops via
+    `doc.apply_op`, `STRUCT_OPS` in `document.py`), so the history can be saved in the
+    file (`history_io.py`). Renaming an op breaks histories saved under the old name.
+  The replay tests compare every state pixel for pixel, also after a save + load; keep
+  them at 0 mismatches.
 - **Projects and branches** (`project.py`): a tab and a `.mpillow` file hold a
   `Project`; each branch is a full, independent `Document` (own size, layers, undo
-  stack). Branch operations are not undo steps. The file format is version 2; version 1
-  files must keep loading.
+  stack). Branch operations are not undo steps. The file format is version 5 (4 added
+  the optional saved undo history, 5 text layers); versions 1–4 must keep loading.
+- **Text layers** (`textlayer.py`): a layer with `text` is always drawn from its
+  `TextData`, never painted on. Anything that changes its pixels must call
+  `dialogs.confirm_pixels()` first (asks to convert it to a pixel layer).
 - **Memory** (see "Memory management" in the architecture doc):
   - never connect a lambda that captures a canvas or document to a long-lived object's
     signal (`ToolState`, `MainWindow`, panels); use bound methods and `self.sender()`,

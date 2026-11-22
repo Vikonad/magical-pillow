@@ -20,11 +20,15 @@ import numpy as np
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from .document import Document, Layer
+from .document import Document, Layer, _unpack
 from .imageops import WORK_FORMAT
 
 PROJECT_EXT = ".mpillow"
-FORMAT_VERSION = 3
+# 1: one image, no branches. 2: branches. 3: the canvas is a color, not a layer.
+# 4: may hold each branch's undo history (history/NNNN.json, see history_io.py).
+# 5: a layer may be a text layer ("text" in its entry; its pixels are still saved, so
+#    older versions open it as a normal layer).
+FORMAT_VERSION = 5
 FIRST_BRANCH = "main"
 
 
@@ -47,6 +51,9 @@ class Project(QObject):
         # Grows with every undo-stack move in any branch and every branch change. Autosave
         # (recovery.py) compares it with the value at its last copy to see what changed.
         self.edit_count = 0
+        # Problems found while loading that didn't stop it (e.g. an unreadable undo
+        # history: the project opens without it). The window shows them.
+        self.load_warnings: list[str] = []
         # (modification time, size) of `path` when we last read or wrote it, to notice
         # changes made by other programs (see MainWindow._check_disk). `disk_answered` is
         # the state of the file the user was last asked about, so they're asked only once.
@@ -144,12 +151,12 @@ class Project(QObject):
             self.current_changed.emit(self.doc)
 
     # ------------------------------------------------------------------ persistence
-    def save(self, path: Path):
+    def save(self, path: Path, history: bool = True):
         """Write every branch to `path`, all on this thread (see `prepare_save` for the
         background version the window uses)."""
-        self.finish_save(self.prepare_save(path).run())
+        self.finish_save(self.prepare_save(path, history).run())
 
-    def prepare_save(self, path: Path) -> "SaveJob":
+    def prepare_save(self, path: Path, history: bool = True, autosave: bool = False) -> "SaveJob":
         """Collect what a save needs, quickly, on the UI thread; `SaveJob.run()` then does
         the slow part (PNG encoding, writing the file) on any thread, and `finish_save`
         marks the project saved.
@@ -158,33 +165,54 @@ class Project(QObject):
         stored once. The job holds QImage copies: they share pixels with the layers
         (copy-on-write), so this is free, and edits made while the job runs get their own
         pixels instead of changing what is being saved.
+
+        With `history`, each branch's undo history is saved too (history_io.py): its steps
+        and the state before the first step. `autosave`: this is a recovery copy, not the
+        user's file, so the history keeps its own "saved" step instead of this one.
         """
+        from . import history_io   # imports ops → effects; not needed just to load this module
         path = Path(path)
         manifest = {"format": "magical-pillow", "version": FORMAT_VERSION, "name": self.name,
                     "current": self.current, "branches": []}
-        written: dict[int, str] = {}    # QImage.cacheKey() -> file in the zip
-        images: list[QImage] = []       # one per file, in file order
+        written: dict = {}              # QImage.cacheKey() (or id of packed pixels) -> file in the zip
+        images: list = []               # one per file, in file order: QImage or packed pixels
+
+        def add_image(img) -> str:
+            key = ("packed", id(img[0])) if isinstance(img, tuple) else img.cacheKey()
+            if key not in written:
+                written[key] = f"layers/{len(written):04d}.png"
+                images.append(img if isinstance(img, tuple) else QImage(img))
+            return written[key]
+
+        histories: dict[str, str] = {}  # file in the zip -> JSON text
+        warnings: list[str] = []
         for doc in self.branches:
             color = doc.canvas_color
             entry = {"name": doc.name, "width": doc.width, "height": doc.height,
                      "canvas_color": color.name(QColor.NameFormat.HexArgb) if color is not None else None,
                      "active": doc.active, "layers": []}
             for layer in doc.layers:
-                key = layer.image.cacheKey()
-                if key not in written:
-                    written[key] = f"layers/{len(written):04d}.png"
-                    images.append(QImage(layer.image))
-                entry["layers"].append({"name": layer.name, "visible": layer.visible,
-                                        "opacity": layer.opacity, "x": layer.x, "y": layer.y,
-                                        "file": written[key]})
+                entry["layers"].append(history_io.layer_entry(layer, add_image(layer.image)))
+            if history:
+                try:
+                    data = history_io.encode_history(doc, add_image, clean_here=not autosave)
+                except Exception as exc:   # a step that can't be saved: save the pixels anyway
+                    data = None
+                    warnings.append(f"The undo history of “{doc.name}” was not saved ({exc}).")
+                if data is not None:
+                    name = f"history/{len(histories):04d}.json"
+                    histories[name] = json.dumps(data, separators=(",", ":"))
+                    entry["history"] = name
             manifest["branches"].append(entry)
         # The preview is drawn by the job too, from a copy of the current branch's state
         # (a snapshot shares the layer pixels, like the images above).
         preview = self.doc.snapshot()
         # Where each branch's history stood, to tell later whether it changed meanwhile.
         marks = [(doc, doc.undo_stack.index(), _top_command(doc)) for doc in self.branches]
-        return SaveJob(path, manifest, list(written.values()), images, preview, marks,
-                       self._structure_version)
+        job = SaveJob(path, manifest, list(written.values()), images, preview, marks,
+                      self._structure_version, histories)
+        job.warnings = warnings
+        return job
 
     def finish_save(self, job: "SaveJob"):
         """Mark the project saved (UI thread, after `job.run()` succeeded).
@@ -212,6 +240,7 @@ class Project(QObject):
     @classmethod
     def load(cls, path: Path) -> "Project":
         path = Path(path)
+        warnings: list[str] = []
         with zipfile.ZipFile(path) as zf:
             m = json.loads(zf.read("manifest.json"))
             if m.get("format") != "magical-pillow":
@@ -221,21 +250,28 @@ class Project(QObject):
             else:   # version 1: a single image, no branches
                 entries = [{"name": FIRST_BRANCH, **{k: m[k] for k in ("width", "height", "layers")},
                             "active": m.get("active", 0)}]
+            histories = {}   # branch number -> its saved undo history (version 4)
+            for i, e in enumerate(entries):
+                if e.get("history"):
+                    try:
+                        histories[i] = json.loads(zf.read(e["history"]))
+                    except (KeyError, ValueError) as exc:
+                        warnings.append(f"The undo history of “{e.get('name')}” could not be read ({exc}).")
             # A file used by several branches is loaded once. Decoding is the slow part, and
             # Qt lets go of Python's lock while it decodes, so it runs on several threads.
             files = list(dict.fromkeys(le["file"] for e in entries for le in e["layers"]))
+            files += sorted({f for h in histories.values() for f in _history_images(h)} - set(files))
             data = [zf.read(f) for f in files]
             with _pool() as pool:
                 images = dict(zip(files, pool.map(_png_image, data)))
             docs = []
-            for e in entries:
+            for i, e in enumerate(entries):
                 layers = []
                 for le in e["layers"]:
                     f = le["file"]
                     if images[f].isNull():
                         raise ValueError(f"Could not read {f}")
-                    layers.append(Layer(le["name"], QImage(images[f]), le.get("visible", True),
-                                        le.get("opacity", 1.0), int(le.get("x", 0)), int(le.get("y", 0))))
+                    layers.append(_layer(le, images[f]))
                 if not layers:
                     raise ValueError(f"Branch “{e.get('name')}” contains no layers")
                 if m.get("version", 1) < 3 and layers[0].name == "canvas":
@@ -243,9 +279,12 @@ class Project(QObject):
                     # Now the canvas is the frame under all layers, so give it another name.
                     layers[0].name = "background"
                 color = e.get("canvas_color")
-                docs.append(Document(e.get("name") or FIRST_BRANCH, int(e["width"]), int(e["height"]),
-                                     QColor(color) if color else None,
-                                     layers=layers, active=int(e.get("active", 0))))
+                doc = Document(e.get("name") or FIRST_BRANCH, int(e["width"]), int(e["height"]),
+                               QColor(color) if color else None,
+                               layers=layers, active=int(e.get("active", 0)))
+                if i in histories:
+                    _load_history(doc, histories[i], images, warnings)
+                docs.append(doc)
         if not docs:
             raise ValueError("Project contains no branches")
         project = cls(path.stem, docs[0])
@@ -254,6 +293,7 @@ class Project(QObject):
         project.current = max(0, min(int(m.get("current", 0)), len(docs) - 1))
         project.path = path
         project.disk_stamp = file_stamp(path)
+        project.load_warnings = warnings
         return project
 
     @classmethod
@@ -284,6 +324,43 @@ def file_stamp(path) -> tuple | None:
     return st.st_mtime_ns, st.st_size
 
 
+def _layer(le: dict, image: QImage) -> Layer:
+    """A layer from its manifest entry. Only files with text layers need history_io (it
+    imports ops → effects, which is slow), so plain layers are made here."""
+    if "text" in le:
+        from . import history_io
+        return history_io.layer_from_entry(le, image)
+    return Layer(le["name"], QImage(image), le.get("visible", True), le.get("opacity", 1.0),
+                 int(le.get("x", 0)), int(le.get("y", 0)))
+
+
+def _history_images(data: dict) -> set[str]:
+    from . import history_io
+    try:
+        return history_io.image_files(data)
+    except Exception:
+        return set()
+
+
+def _load_history(doc: Document, data: dict, images: dict, warnings: list[str]):
+    """Give `doc` its saved undo history. If that fails, the branch opens without one
+    (its pixels are fine: they come from the layers, not the history)."""
+    from . import history_io
+
+    def image(name: str) -> QImage:
+        img = images.get(name)
+        if img is None or img.isNull():
+            raise ValueError(f"Could not read {name}")
+        return img
+    try:
+        history_io.decode_history(doc, data, image)
+    except Exception as exc:
+        doc.undo_stack.clear()
+        why = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc   # KeyError's str() adds quotes
+        warnings.append(f"The undo history of “{doc.name}” could not be restored ({why}). "
+                        "The image itself is fine.")
+
+
 def _top_command(doc: Document):
     """The undo step the branch's current state comes from (None at the start)."""
     i = doc.undo_stack.index()
@@ -294,16 +371,18 @@ class SaveJob:
     """Everything a save needs, collected by `Project.prepare_save`. `run()` only reads
     its own copies, so it can run on a worker thread while the user keeps editing."""
 
-    def __init__(self, path: Path, manifest: dict, files: list[str], images: list[QImage], preview,
-                 marks: list, structure_version: int):
+    def __init__(self, path: Path, manifest: dict, files: list[str], images: list, preview,
+                 marks: list, structure_version: int, histories: dict[str, str] | None = None):
         self.path = path
         self.manifest = manifest
         self.files = files                  # file names in the zip, one per image
-        self.images = images
+        self.images = images                # QImage, or packed pixels of a checkpoint layer
+        self.histories = histories or {}    # file in the zip -> undo history JSON
         self.preview = preview              # DocState of the current branch, for preview.png
         self.marks = marks                  # (doc, undo index, top command) per branch
         self.structure_version = structure_version
         self.stamp: tuple | None = None     # file_stamp() of the written file
+        self.warnings: list[str] = []       # e.g. a history that couldn't be saved
 
     def run(self) -> "SaveJob":
         """Encode the layers and write the file. The file is written under a temporary
@@ -319,6 +398,8 @@ class SaveJob:
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
                 for name, data in zip(self.files, pngs):
                     zf.writestr(name, data, compress_type=zipfile.ZIP_STORED)   # PNG is already compressed
+                for name, text in self.histories.items():
+                    zf.writestr(name, text)
                 zf.writestr("manifest.json", json.dumps(self.manifest, indent=2))
                 zf.writestr("preview.png", _png_bytes(_preview_image(self.preview)),
                             compress_type=zipfile.ZIP_STORED)
@@ -365,9 +446,11 @@ def _png_image(data: bytes) -> QImage:
     return QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_ARGB32).convertToFormat(WORK_FORMAT)
 
 
-def _png_bytes(img: QImage) -> bytes:
-    """`img` as PNG. Quality 80 = the fastest zlib level: about 3× faster than Qt's
+def _png_bytes(img) -> bytes:
+    """`img` (a QImage, or packed pixels from document._pack) as PNG. Quality 80 = the fastest zlib level: about 3× faster than Qt's
     default and ~20 % bigger files (the pixels are the same, PNG is lossless)."""
+    if isinstance(img, tuple):
+        img = _unpack(img)
     ba = QByteArray()
     buf = QBuffer(ba)
     buf.open(QIODevice.OpenModeFlag.WriteOnly)

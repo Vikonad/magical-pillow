@@ -13,6 +13,9 @@ THUMB = QSize(56, 40)
 EYE_W = 30          # width of the eye column on the left of each row
 EYE_ICON = 18       # eye icon size
 VISIBLE_ROLE = Qt.ItemDataRole.UserRole + 1   # True/False for layers, None for the canvas row
+TEXT_ROLE = Qt.ItemDataRole.UserRole + 2      # True for text layer rows
+ROW_H = THUMB.height() + 12                   # height of a row with a thumbnail
+TEXT_ROW_H = 30                               # text layer rows: no thumbnail, so thinner
 
 
 def _thumbnail(img: QImage) -> QIcon:
@@ -108,8 +111,9 @@ class LayerDelegate(QStyledItemDelegate):
         return QRect(rect.left() + EYE_W, rect.center().y() - THUMB.height() // 2 + 1, THUMB.width(), THUMB.height())
 
     @classmethod
-    def _text_rect(cls, rect: QRect) -> QRect:
-        left = cls._thumb_rect(rect).right() + 10
+    def _text_rect(cls, rect: QRect, thumb: bool = True) -> QRect:
+        """Where the name goes: after the thumbnail, or right after the eye (text layers)."""
+        left = cls._thumb_rect(rect).right() + 10 if thumb else rect.left() + EYE_W + 4
         return QRect(left, rect.top(), max(0, rect.right() - left - 4), rect.height())
 
     def paint(self, painter: QPainter, option, index):
@@ -144,17 +148,17 @@ class LayerDelegate(QStyledItemDelegate):
         if is_canvas:
             painter.setPen(option.palette.color(QPalette.ColorRole.PlaceholderText))
         painter.setFont(option.font)
-        text_rect = self._text_rect(rect)
+        text_rect = self._text_rect(rect, not index.data(TEXT_ROLE))
         text = option.fontMetrics.elidedText(index.data(Qt.ItemDataRole.DisplayRole) or "",
                                              Qt.TextElideMode.ElideRight, text_rect.width())
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
         painter.restore()
 
     def sizeHint(self, option, index):
-        return QSize(EYE_W + THUMB.width() + 120, THUMB.height() + 12)
+        return QSize(EYE_W + THUMB.width() + 120, TEXT_ROW_H if index.data(TEXT_ROLE) else ROW_H)
 
     def updateEditorGeometry(self, editor, option, index):
-        r = self._text_rect(option.rect)
+        r = self._text_rect(option.rect, not index.data(TEXT_ROLE))
         editor.setGeometry(r.adjusted(-4, 6, 0, -6))
 
 
@@ -247,10 +251,18 @@ class LayersPanel(QWidget):
             n = len(doc.layers)
             for row in range(n):
                 layer = doc.layers[n - 1 - row]
-                item = QListWidgetItem(_layer_thumbnail(doc, n - 1 - row), layer.name)
+                is_text = layer.text is not None
+                # Text layers get no thumbnail (their name already shows the text), so their
+                # rows are thinner. Not making one also saves scaling a canvas-size image.
+                item = QListWidgetItem(layer.name)
+                if not is_text:
+                    item.setIcon(_layer_thumbnail(doc, n - 1 - row))
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
                 item.setData(VISIBLE_ROLE, layer.visible)
-                item.setSizeHint(QSize(0, THUMB.height() + 12))
+                item.setData(TEXT_ROLE, is_text)
+                if is_text:
+                    item.setToolTip(f"Text layer “{layer.name}”: select it to edit its text in the Text panel")
+                item.setSizeHint(QSize(0, TEXT_ROW_H if is_text else ROW_H))
                 self.list.addItem(item)
             # The canvas: always the bottom row. It can't be selected, renamed, hidden,
             # moved or deleted; double-click opens Canvas Properties.
@@ -260,7 +272,7 @@ class LayersPanel(QWidget):
             item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             item.setData(VISIBLE_ROLE, None)
             item.setToolTip(f"Canvas: {doc.width} × {doc.height} px, {fill}. Double-click to change.")
-            item.setSizeHint(QSize(0, THUMB.height() + 12))
+            item.setSizeHint(QSize(0, ROW_H))
             self.list.addItem(item)
             self.list.setCurrentRow(n - 1 - doc.active)
         with QSignalBlocker(self.opacity):
@@ -280,7 +292,11 @@ class LayersPanel(QWidget):
             with QSignalBlocker(self.list):
                 self.list.setCurrentRow(len(self.doc.layers) - 1 - self.doc.active)
             return
-        self.doc.set_active(self._index_for_row(row))
+        index = self._index_for_row(row)
+        self.doc.set_active(index)
+        if self.doc.layers[index].text is not None:
+            # A text layer is edited in the Text panel: make sure it is open.
+            self.win.text_dock.show()
 
     def _item_double_clicked(self, item: QListWidgetItem):
         if self._is_canvas_row(self.list.row(item)):

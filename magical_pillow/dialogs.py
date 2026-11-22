@@ -1,5 +1,5 @@
 """Dialogs: New Project, Canvas Properties (canvas size, resize image, canvas color),
-Recover Projects (after a crash)."""
+Recover Projects (after a crash), Preferences."""
 from __future__ import annotations
 
 import math
@@ -10,8 +10,9 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPushButton, QSizePolicy, QSpinBox,
-                               QVBoxLayout, QWidget, QColorDialog)
+                               QVBoxLayout, QWidget, QColorDialog, QGroupBox)
 
+from .settings import Preferences
 from .widgets import ColorButton
 
 MAX_SIDE = 30000
@@ -437,8 +438,9 @@ class RecoveryDialog(QDialog):
             "Magical Pillow didn't close normally last time. "
             + ("This project was" if n == 1 else f"These {n} projects were")
             + " autosaved with changes that weren't saved.\n\n"
-            "Restored projects open as unsaved, under their old file name. "
-            "Their undo history can't be restored. Unchecked projects are kept for next time.")
+            "Restored projects open as unsaved, under their old file name, with their undo "
+            "history (unless that is turned off in Preferences). "
+            "Unchecked projects are kept for next time.")
         msg.setWordWrap(True)
         lay.addWidget(msg)
         self.list = QListWidget()
@@ -480,3 +482,81 @@ class RecoveryDialog(QDialog):
         if r == QMessageBox.StandardButton.Yes:
             self.choice = "discard"
             self.accept()
+
+
+class PreferencesDialog(QDialog):
+    """Edit → Preferences: autosave and undo history settings.
+
+    After exec() returns true, `preferences()` gives the chosen settings.
+    """
+
+    def __init__(self, prefs: Preferences, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Preferences")
+        lay = QVBoxLayout(self)
+
+        box = QGroupBox("Autosave")
+        form = QFormLayout(box)
+        self.autosave = QCheckBox("Autosave projects with unsaved changes")
+        self.autosave.setToolTip("Copies go to a recovery folder, never over your own files. "
+                                 "After a crash, Magical Pillow offers to restore them.")
+        self.autosave.setChecked(prefs.autosave)
+        form.addRow(self.autosave)
+        self.minutes = QSpinBox(minimum=1, maximum=60, suffix=" min")
+        self.minutes.setValue(prefs.autosave_minutes)
+        form.addRow("Every:", self.minutes)
+        self.edits = QSpinBox(minimum=1, maximum=1000, suffix=" edits")
+        self.edits.setValue(prefs.autosave_edits)
+        form.addRow("Or after:", self.edits)
+        self.autosave.toggled.connect(self.minutes.setEnabled)
+        self.autosave.toggled.connect(self.edits.setEnabled)
+        self.minutes.setEnabled(prefs.autosave)
+        self.edits.setEnabled(prefs.autosave)
+        lay.addWidget(box)
+
+        box = QGroupBox("Undo history")
+        col = QVBoxLayout(box)
+        self.history_files = QCheckBox("Save the undo history in project files")
+        self.history_files.setChecked(prefs.history_in_files)
+        col.addWidget(self.history_files)
+        self.history_autosave = QCheckBox("Keep the undo history in autosaved copies")
+        self.history_autosave.setChecked(prefs.history_in_autosave)
+        col.addWidget(self.history_autosave)
+        note = QLabel("With the history, you can undo after opening a project again. The file also "
+                      "keeps the image as it was before the first step, so it gets bigger.")
+        note.setWordWrap(True)
+        note.setEnabled(False)      # drawn in the dimmer text color: a hint, not a setting
+        col.addWidget(note)
+        lay.addWidget(box)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self.setMinimumWidth(420)
+
+    def preferences(self) -> Preferences:
+        return Preferences(autosave=self.autosave.isChecked(), autosave_minutes=self.minutes.value(),
+                           autosave_edits=self.edits.value(), history_in_files=self.history_files.isChecked(),
+                           history_in_autosave=self.history_autosave.isChecked())
+
+
+# ---------------------------------------------------------------------------- text layers
+def confirm_pixels(parent, doc, index: int | None = None) -> bool:
+    """Before changing the pixels of layer `index` (default: the active one): if it is a
+    text layer, ask to turn it into a normal pixel layer. True if the pixels may be
+    changed now (it wasn't text, or the user said yes and it was converted)."""
+    index = doc.active if index is None else index
+    layer = doc.layers[index]
+    if layer.text is None:
+        return True
+    answer = QMessageBox.question(
+        parent, "Text Layer",
+        f"“{layer.name}” is a text layer. To paint on it or change its pixels, it has to be "
+        "turned into a normal pixel layer, and then you can't edit the text any more.\n\n"
+        "Convert it to pixels?",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+    if answer != QMessageBox.StandardButton.Yes:
+        return False
+    doc.rasterize_layer(index)
+    return True

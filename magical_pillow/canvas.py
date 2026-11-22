@@ -5,14 +5,14 @@ import math
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QImage, QPainter,
-                           QPainterPath, QPalette, QPen, QPixmap)
+from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPalette, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QWidget
 
 from .cursors import brush_cursor
+from .dialogs import confirm_pixels
 from .document import Document
-from .imageops import flood_fill
 from .strokes import BrushTrail, StrokeStyle, draw_shape, shape_bounds, stroke_shape
+from .textlayer import TextData
 from .tools import ToolState
 
 MIN_ZOOM, MAX_ZOOM = 0.02, 64.0
@@ -65,6 +65,7 @@ class CanvasView(QWidget):
         self._select_start: QPointF | None = None
         self._move: tuple | None = None     # Move tool drag: (layer index, start point, x, y)
         self._hover: QPointF | None = None  # image coords
+        self._text_cache: tuple | None = None   # (settings, TextData at 0, 0) for the text preview
         self._ants = 0
 
         self.setMouseTracking(True)
@@ -240,9 +241,9 @@ class CanvasView(QWidget):
                 for y in range(src.top(), src.bottom() + 2):
                     p.drawLine(QPointF(src.left(), y), QPointF(src.right() + 1, y))
             if (self.tools.tool == "text" and self._hover is not None and self._stroke is None
-                    and self.tools.needed_panel() is None):
+                    and self.tools.needed_panel() is None and self.tools.text):
                 p.setOpacity(0.6)
-                paint_text(p, self._hover, self._text_params())
+                self._preview_text(self._hover).paint(p)
             p.restore()
 
         # The canvas border: a dark line with a light line around it, so the edge of the
@@ -287,38 +288,34 @@ class CanvasView(QWidget):
         return QRect(QPoint(math.floor(x0), math.floor(y0)), QPoint(math.ceil(x1) - 1, math.ceil(y1) - 1))
 
     # ------------------------------------------------------------------ text
-    def _text_params(self) -> dict:
-        """Snapshot of the text settings (so the history can redraw the text exactly)."""
+    def _preview_text(self, pos: QPointF) -> TextData:
+        """The text the Text tool would place at `pos`, for the preview under the mouse.
+        Laying the text out is the slow part, so it is done once per settings and moved."""
         t = self.tools
-        return {"text": t.text, "font": QFont(t.make_font()), "color": QColor(t.text_color),
-                "bg": QColor(t.text_bg) if t.text_bg is not None else None, "antialias": t.antialias}
-
-    def _text_rect(self, pos: QPointF) -> QRect:
-        return text_rect(pos, self._text_params())
+        key = (t.text, t.font_family, t.font_size, t.bold, t.italic, t.underline, t.text_color.rgba(),
+               t.text_bg.rgba() if t.text_bg is not None else None, t.antialias)
+        if self._text_cache is None or self._text_cache[0] != key:
+            self._text_cache = (key, TextData.from_tools(t, QPointF(0, 0)))
+        at = pos.toPoint()
+        return self._text_cache[1].mapped(QTransform.fromTranslate(at.x(), at.y()))
 
     def _commit_text(self, pos: QPointF):
+        """Place the Text panel's text at `pos` as a new text layer. The text is turned into
+        outlines now, once (see textlayer.py)."""
         if not self.tools.text.strip():
             self.message.emit("Type something in the Text panel first, then click on the canvas.")
             return
-        params = self._text_params()
-        pos = QPointF(pos)
-        rect = text_rect(pos, params).intersected(self.doc.work_rect())
-        # Turn the text into outlines once, now, and keep them: asking the font engine
-        # again later can give very slightly different glyph shapes.
-        path = text_path(pos, params)
-        bg = text_rect(pos, params) if params["bg"] is not None else None
-
-        def fn(region: QImage) -> QImage:
-            out = QImage(region)
-            p = QPainter(out)
-            p.translate(-rect.topLeft())
-            fill_text(p, path, bg, params)
-            p.end()
-            return out
-        self.doc.apply_to_layer(fn, "Text", rect=rect)
+        self.doc.add_text_layer(TextData.from_tools(self.tools, QPointF(pos)))
+        self.message.emit("Added a text layer. Select it in the Layers panel to edit its text in the Text panel.")
 
     # ------------------------------------------------------------------ strokes
     def _begin_stroke(self, pt: QPointF, constrain: bool):
+        if self.doc.active_layer.text is not None:
+            # A text layer is drawn from its text. Ask to convert it; the dialog took the
+            # mouse release, so the stroke starts with the next press.
+            if confirm_pixels(self, self.doc):
+                self.message.emit("The text layer is now a pixel layer: you can draw on it.")
+            return
         layer = self.doc.active_layer
         if not layer.visible:
             self.message.emit(f"Layer “{layer.name}” is hidden.")
@@ -489,7 +486,7 @@ class CanvasView(QWidget):
         if pt is None:
             return QRect()
         if self.tools.tool == "text":
-            return self.image_rect_to_widget(self._text_rect(pt)).toAlignedRect().adjusted(-4, -4, 4, 4)
+            return self.image_rect_to_widget(self._preview_text(pt).bounds()).toAlignedRect().adjusted(-4, -4, 4, 4)
         c = self.to_widget(pt)
         r = self.tools.width * self.zoom / 2 + 4
         return QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r).toAlignedRect()
@@ -595,54 +592,15 @@ class CanvasView(QWidget):
     def _fill(self, pt: QPointF):
         ip = self._pixel(pt)
         rect = self.doc.work_rect()
-        if ip is None or not rect.contains(ip):
+        if ip is None or not rect.contains(ip) or not confirm_pixels(self, self.doc):
             return
         color = QColor(self.tools.paint_color())
         tol = self.tools.tolerance
         rect, ip = QRect(rect), QPoint(ip)
         self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
         try:
-            self.doc.apply_to_layer(
-                lambda region: flood_fill(region, ip.x() - rect.x(), ip.y() - rect.y(), color, tol),
-                "Fill", rect=rect)
+            self.doc.apply_op("flood_fill", {"x": ip.x() - rect.x(), "y": ip.y() - rect.y(), "color": color,
+                                             "tolerance": tol}, "Fill", rect=rect)
         finally:
             self._update_cursor()
 
-
-def text_rect(pos: QPointF, params: dict) -> QRect:
-    fm = QFontMetrics(params["font"])
-    r = fm.boundingRect(QRect(0, 0, 100000, 100000), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                        params["text"] or " ")
-    return r.translated(pos.toPoint())
-
-
-def text_path(pos: QPointF, params: dict) -> QPainterPath:
-    """The text as vector outlines, laid out like QPainter.drawText(rect, AlignLeft | AlignTop)."""
-    font = params["font"]
-    fm = QFontMetricsF(font)
-    r = text_rect(pos, params)
-    path = QPainterPath()
-    y = r.top() + fm.ascent()
-    for line in params["text"].split("\n"):
-        path.addText(QPointF(r.left(), y), font, line)
-        y += fm.lineSpacing()
-    return path
-
-
-def paint_text(p: QPainter, pos: QPointF, params: dict):
-    """Draw text (used for the preview under the mouse)."""
-    if params["text"]:
-        fill_text(p, text_path(pos, params), text_rect(pos, params) if params["bg"] is not None else None, params)
-
-
-def fill_text(p: QPainter, path: QPainterPath, bg: QRect | None, params: dict):
-    """Draw text by filling its outline.
-
-    Not QPainter.drawText(): that goes through Qt's glyph cache, whose antialiased edges
-    can differ slightly depending on what was drawn before, and the undo history needs
-    to redraw text with exactly the same pixels.
-    """
-    if bg is not None:
-        p.fillRect(bg, params["bg"])
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, params["antialias"])
-    p.fillPath(path, params["color"])
